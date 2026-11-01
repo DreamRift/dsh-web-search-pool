@@ -90,6 +90,8 @@ function snapshotConfig(config) {
   return {
     enabled: refValue(config?.enabled) ?? true,
     fallbackToOfficial: refValue(config?.fallbackToOfficial) === true,
+    fetchEnabled: refValue(config?.fetchEnabled) ?? true,
+    fetchFallbackToOfficial: refValue(config?.fetchFallbackToOfficial) === true,
     providers,
     strategy: refValue(config?.strategy),
     providerPriority: refValue(config?.providerPriority),
@@ -192,6 +194,8 @@ export function apply(ctx, config) {
   const takeover = new SearchTakeover(provider, {
     enabled: refValue(config?.enabled) ?? true,
     fallbackToOfficial: refValue(config?.fallbackToOfficial) === true,
+    fetchEnabled: refValue(config?.fetchEnabled) ?? true,
+    fetchFallbackToOfficial: refValue(config?.fetchFallbackToOfficial) === true,
     onFallbackSync: fallbackSync,
     logger: ctx.logger,
   });
@@ -230,6 +234,8 @@ export function apply(ctx, config) {
     const next = snapshotConfig(config);
     takeover.setEnabled(next.enabled);
     takeover.setFallbackToOfficial(next.fallbackToOfficial);
+    takeover.setFetchEnabled(next.fetchEnabled);
+    takeover.setFetchFallbackToOfficial(next.fetchFallbackToOfficial);
     provider.refreshUsage(resolveOptions(ctx, next)).catch((error) => {
       ctx.logger?.warn?.('search-pool: usage refresh after config change failed: ' + String(error?.message ?? error));
     });

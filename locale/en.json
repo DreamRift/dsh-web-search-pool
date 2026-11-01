@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Search Key Pool",
-    "description": "Multi-key, multi-provider web search (Tavily + Exa) that transparently takes over the official search, with rate-limit aware load balancing"
+    "description": "Multi-key, multi-provider web search and fetch (Tavily + Exa; web_search / web_fetch) that transparently takes over the official providers, with rate-limit aware load balancing"
   }
 }

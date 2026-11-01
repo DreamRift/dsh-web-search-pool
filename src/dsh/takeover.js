@@ -42,6 +42,16 @@ export const OFFICIAL_SEARCH_PROVIDER_IDS = Object.freeze([
   'deepseek-official',
 ]);
 
+/**
+ * 官方 fetch provider id（降级路径与官方委托使用，顺序即偏好）：
+ * - `deepseek-fetch-api`：DeepSeek 云端 Fetch（`POST /v1/tools/fetch`，消耗平台额度）；
+ * - `http`：宿主自带的本机直连匿名抓取（`dsh-web-fetch-http`，零额度）。
+ */
+export const OFFICIAL_FETCH_PROVIDER_IDS = Object.freeze([
+  'deepseek-fetch-api',
+  'http',
+]);
+
 /** 读取 volatile 字段的当前值（Ref 取 `.get()`，普通值原样返回）。 */
 function refValue(field) {
   return field != null && typeof field.get === 'function' ? field.get() : field;
@@ -50,6 +60,12 @@ function refValue(field) {
 /** 读取 web 服务的 provider 注册表；不是 Map 时返回 null（走降级路径）。 */
 export function searchRegistryOf(web) {
   const registry = web?.searchProviders;
+  return registry instanceof Map ? registry : null;
+}
+
+/** 读取 web 服务的 fetch provider 注册表；不是 Map 时返回 null（走降级路径）。 */
+export function fetchRegistryOf(web) {
+  const registry = web?.fetchProviders;
   return registry instanceof Map ? registry : null;
 }
 
@@ -79,6 +95,10 @@ export class SearchTakeover {
     this.provider = provider;
     this.enabled = options.enabled ?? true;
     this.fallbackToOfficial = options.fallbackToOfficial === true;
+    /** fetch 接管独立开关（`fetchEnabled`）；总开关 `enabled` 关闭时 fetch 一并关闭。 */
+    this.fetchEnabled = options.fetchEnabled ?? true;
+    /** 池抓取不可用/失败时是否回退官方 fetch（默认 false，与搜索语义对齐）。 */
+    this.fetchFallbackToOfficial = options.fetchFallbackToOfficial === true;
     this.onFallbackSync = typeof options.onFallbackSync === 'function' ? options.onFallbackSync : null;
     this.logger = options.logger ?? null;
     /** @type {object|null} 当前接管的 web 服务实例。 */
@@ -87,8 +107,14 @@ export class SearchTakeover {
     this.registration = null;
     /** @type {{ descriptor: PropertyDescriptor|undefined, original: Function, patched: Function }|null} */
     this.servicePatch = null;
+    /** @type {{ descriptor: PropertyDescriptor|undefined, original: Function, patched: Function }|null} */
+    this.fetchServicePatch = null;
     /** @type {Map<object, { search: PropertyDescriptor|undefined, available: PropertyDescriptor|undefined }>} */
     this.patches = new Map();
+    /** @type {Map<object, { fetch: PropertyDescriptor|undefined, available: PropertyDescriptor|undefined }>} */
+    this.fetchPatches = new Map();
+    /** 降级路径记录的官方 fetch provider id。 */
+    this.fetchDelegateId = null;
     /** 被冻结/不可 patch 的对象，避免每次 sync 重试刷屏。 */
     this.unpatchable = new WeakSet();
     /** 降级路径的防重入标记。 */
@@ -151,7 +177,10 @@ export class SearchTakeover {
       return false;
     }
     this.mode = 'registry';
-    return this._syncRegistry(registry);
+    const fetchRegistry = fetchRegistryOf(this.web);
+    const changedSearch = this._syncRegistry(registry);
+    const changedFetch = fetchRegistry != null ? this._syncFetchRegistry(fetchRegistry) : false;
+    return changedSearch || changedFetch;
   }
 
   /**
@@ -178,6 +207,31 @@ export class SearchTakeover {
     this.fallbackToOfficial = value === true;
   }
 
+  /**
+   * 切换 fetch 接管。服务级 patch 的 wrapper 每次调用都读该字段，无需重装；
+   * provider 级降级路径需要按状态恢复/替换官方 fetch provider。
+   * @param {boolean} value
+   */
+  setFetchEnabled(value) {
+    if (this.disposed) return;
+    const next = value !== false;
+    if (this.fetchEnabled === next) return;
+    this.fetchEnabled = next;
+    if (this.mode === 'registry') {
+      const fetchRegistry = fetchRegistryOf(this.web);
+      if (fetchRegistry != null) this._syncFetchRegistry(fetchRegistry);
+    }
+  }
+
+  /**
+   * 切换「池抓取不可用时回退官方 fetch」。wrapper 每次调用都读该字段。
+   * @param {boolean} value
+   */
+  setFetchFallbackToOfficial(value) {
+    if (this.disposed) return;
+    this.fetchFallbackToOfficial = value === true;
+  }
+
   /** 恢复全部替换并注销池 provider（插件卸载时调用）。 */
   dispose() {
     this.disposed = true;
@@ -187,19 +241,24 @@ export class SearchTakeover {
   /** 恢复全部替换、注销池 provider，但保留 `enabled` 状态（重挂到新实例前调用）。 */
   detach() {
     this._restoreService();
+    this._restoreFetchService();
     this._restoreAll();
+    this._restoreFetchAll();
     this._unregister();
     this.web = null;
     this.mode = 'none';
     this.delegateId = null;
+    this.fetchDelegateId = null;
   }
 
   // ── 安装 ──────────────────────────────────────────────────────────────────
 
-  /** 优先服务级接管；不可行时退回 provider 级；再不行退回配置同步。 */
+  /** 优先服务级接管（search 与 fetch 各自独立 patch）；不可行时退回 provider 级；再不行退回配置同步。 */
   _install(web) {
     if (this._patchService(web)) {
       this.mode = 'service';
+      // fetch patch 独立于 search：失败只影响 fetch，不影响 search 接管状态。
+      this._patchFetchService(web);
       return;
     }
     const registry = searchRegistryOf(web);
@@ -242,6 +301,55 @@ export class SearchTakeover {
     this.servicePatch = { descriptor, original, patched };
     this._info('takeover installed at web.search (provider-id agnostic)');
     return true;
+  }
+
+  /**
+   * 在 web 服务实例上定义 own `fetch`（0.6.0 起与 search 同模式）：
+   * 启用且 `fetchEnabled` 时走 key 池抓取；否则原样转发 `WebRuntime.fetch`
+   * （由它按 `fetchProvider` 配置选官方 provider）。池 provider 不注册进
+   * `fetchProviders`，转发原方法不存在递归风险。
+   * @returns {boolean} 是否安装成功。
+   */
+  _patchFetchService(web) {
+    if (this.fetchServicePatch != null) return true;
+    const original = web.fetch;
+    if (typeof original !== 'function') return false;
+    const descriptor = Object.getOwnPropertyDescriptor(web, 'fetch');
+    const self = this;
+    const patched = function fetch(request, signal) {
+      if (self.enabled !== true || self.fetchEnabled !== true) return original.call(web, request, signal);
+      return self._fetchPath(request, signal, {
+        official: () => self._officialFetch(request, signal),
+      });
+    };
+    try {
+      Object.defineProperty(web, 'fetch', {
+        configurable: true,
+        writable: true,
+        value: patched,
+      });
+    } catch (error) {
+      this._warn('web.fetch is not patchable; fetch stays on the host provider: ' + describeError(error));
+      return false;
+    }
+    this.fetchServicePatch = { descriptor, original, patched };
+    this._info('fetch takeover installed at web.fetch');
+    return true;
+  }
+
+  /** 恢复 web 服务原来的 `fetch`（原型方法或原有 own descriptor）。 */
+  _restoreFetchService() {
+    if (this.fetchServicePatch == null) return;
+    const { descriptor } = this.fetchServicePatch;
+    const web = this.web;
+    this.fetchServicePatch = null;
+    if (web == null) return;
+    try {
+      if (descriptor === undefined) delete web.fetch;
+      else Object.defineProperty(web, 'fetch', descriptor);
+    } catch (error) {
+      this._warn('failed to restore web.fetch: ' + describeError(error));
+    }
   }
 
   /** 恢复 web 服务原来的 `search`（原型方法或原有 own descriptor）。 */
@@ -291,6 +399,114 @@ export class SearchTakeover {
       this._warn('pool search failed; official fallback disabled: ' + describeError(error));
       throw this._neutralError(error);
     }
+  }
+
+  // ── 抓取路径 ──────────────────────────────────────────────────────────────
+
+  /**
+   * 统一抓取路径：池可用→池；池不可用/失败→按 `fetchFallbackToOfficial`
+   * 决定回退官方 fetch 还是抛中性错误。`fetchEnabled`/总开关的判定在
+   * 服务级 wrapper 内（未接管时直接走原实现）。
+   * @param {{ url: string }} request
+   * @param {AbortSignal} [signal]
+   * @param {{ official: () => Promise<object> }} fallback
+   */
+  async _fetchPath(request, signal, fallback) {
+    if (!this._poolAvailable()) {
+      if (this.fetchFallbackToOfficial) return fallback.official();
+      throw this._unavailableFetchError();
+    }
+    try {
+      const result = await this.provider.fetch(request, signal);
+      return this._normalizeFetch(result);
+    } catch (error) {
+      if (this._isAbort(error, signal)) throw this._abortFetchError(error);
+      if (this.fetchFallbackToOfficial) {
+        try {
+          return await fallback.official();
+        } catch (officialError) {
+          if (this._isAbort(officialError, signal)) throw this._abortFetchError(officialError);
+          this._warn('official fetch fallback failed: ' + describeError(officialError));
+          throw this._neutralFetchError(officialError);
+        }
+      }
+      this._warn('pool fetch failed; official fallback disabled: ' + describeError(error));
+      throw this._neutralFetchError(error);
+    }
+  }
+
+  /**
+   * 直接调用官方 fetch provider（回退路径）。按当前 `fetchProvider` 选择、再按已知
+   * 官方 id 兜底，最后接受任意非池 provider；跳过已被降级 patch 的对象，避免递归。
+   */
+  async _officialFetch(request, signal) {
+    const registry = fetchRegistryOf(this.web);
+    if (registry == null) throw this._unavailableFetchError();
+    const configured = refValue(this.web?.config?.fetchProvider);
+    const ids = [];
+    if (typeof configured === 'string') ids.push(configured);
+    for (const id of OFFICIAL_FETCH_PROVIDER_IDS) {
+      if (!ids.includes(id)) ids.push(id);
+    }
+    const usable = (provider) => provider != null
+      && !this.fetchPatches.has(provider)
+      && typeof provider.fetch === 'function'
+      && (typeof provider.available !== 'function' || provider.available() === true);
+    for (const id of ids) {
+      const provider = registry.get(id);
+      if (usable(provider)) return provider.fetch(request, signal);
+    }
+    for (const provider of registry.values()) {
+      if (usable(provider)) return provider.fetch(request, signal);
+    }
+    throw this._unavailableFetchError();
+  }
+
+  /**
+   * 把池抓取结果投影成官方 seam 同形结构 `{ url, statusCode, body, truncated }`，
+   * 其中 `body` 限定 `{ kind: 'html'|'text', content }`。
+   */
+  _normalizeFetch(result) {
+    if (result == null || typeof result !== 'object') {
+      throw new WebError('Web fetch returned an invalid result', 'WEB_PROVIDER_ERROR');
+    }
+    const { url, statusCode, body } = result;
+    if (typeof url !== 'string' || url.length === 0 || !Number.isInteger(statusCode)) {
+      throw new WebError('Web fetch returned an invalid result', 'WEB_PROVIDER_ERROR');
+    }
+    if (body == null || typeof body !== 'object'
+        || (body.kind !== 'html' && body.kind !== 'text')
+        || typeof body.content !== 'string') {
+      throw new WebError('Web fetch returned an invalid body', 'WEB_PROVIDER_ERROR');
+    }
+    return {
+      url,
+      statusCode,
+      body: { kind: body.kind, content: body.content },
+      truncated: result.truncated === true,
+    };
+  }
+
+  _abortFetchError(error) {
+    return new WebError('Web fetch was aborted', 'WEB_ABORTED', { cause: error });
+  }
+
+  /** 模型可见的中性抓取错误：不出现 Tavily / key 池 / 官方端点等实现细节。 */
+  _neutralFetchError(error) {
+    if (error instanceof WebError && error.code === 'WEB_ABORTED') return error;
+    if (error instanceof WebError && error.code === 'WEB_INVALID_URL') return error;
+    const rateLimited = error?.retryAfterMs != null || error?.status === 429;
+    return new WebError(
+      rateLimited
+        ? 'Web fetch is temporarily rate limited; try again later.'
+        : 'Web fetch is temporarily unavailable.',
+      rateLimited ? 'WEB_PROVIDER_ERROR' : 'WEB_PROVIDER_UNAVAILABLE',
+      { cause: error },
+    );
+  }
+
+  _unavailableFetchError() {
+    return new WebError('Web fetch is temporarily unavailable.', 'WEB_PROVIDER_UNAVAILABLE');
   }
 
   /** 池是否可用（不发网络；配置/凭据缺失时返回 false）。 */
@@ -495,6 +711,91 @@ export class SearchTakeover {
     return true;
   }
 
+  // ── 抓取的 provider 级降级（服务级 patch 不可行时的兜底，与搜索对称）────────
+
+  /** provider 级降级：按官方 id 替换 fetch provider 的 `fetch` / `available`。 */
+  _syncFetchRegistry(fetchRegistry) {
+    let changed = false;
+    if (this.enabled && this.fetchEnabled) {
+      for (const id of OFFICIAL_FETCH_PROVIDER_IDS) {
+        const provider = fetchRegistry.get(id);
+        if (provider == null) continue;
+        changed = this._patchFetchProvider(provider) || changed;
+      }
+      // 官方行重挂后旧对象可能已不在注册表：丢弃记录即可（对象随旧 fiber 释放）。
+      for (const provider of [...this.fetchPatches.keys()]) {
+        if (!this._isRegistered(fetchRegistry, provider)) this.fetchPatches.delete(provider);
+      }
+    } else {
+      changed = this._restoreFetchAll() || changed;
+    }
+    return changed;
+  }
+
+  /** 替换一个官方 fetch provider 的 `fetch` / `available`（仅降级路径）。 */
+  _patchFetchProvider(provider) {
+    if (this.fetchPatches.has(provider) || this.unpatchable.has(provider)) return false;
+    if (typeof provider.fetch !== 'function' || typeof provider.available !== 'function') {
+      this.unpatchable.add(provider);
+      this._warn('official fetch provider "' + String(provider.id) + '" lacks fetch/available; takeover skipped');
+      return false;
+    }
+    const fetchDesc = Object.getOwnPropertyDescriptor(provider, 'fetch');
+    const available = Object.getOwnPropertyDescriptor(provider, 'available');
+    const originalFetch = provider.fetch;
+    const self = this;
+    const callOriginal = (request, signal) => originalFetch.call(provider, request, signal);
+    try {
+      Object.defineProperty(provider, 'fetch', {
+        configurable: true,
+        writable: true,
+        value: function fetch(request, signal) {
+          return self._fetchPath(request, signal, {
+            official: () => callOriginal(request, signal),
+          });
+        },
+      });
+      // available 恒为 true：让 seam 继续调用 fetch，由 _fetchPath 决定池/中性错误。
+      Object.defineProperty(provider, 'available', {
+        configurable: true,
+        writable: true,
+        value: function available() {
+          return true;
+        },
+      });
+    } catch (error) {
+      this.unpatchable.add(provider);
+      this._warn('failed to patch official fetch provider "' + String(provider.id) + '": ' + describeError(error));
+      return false;
+    }
+    this.fetchPatches.set(provider, { fetch: fetchDesc, available });
+    if (this.fetchDelegateId == null || provider.id === OFFICIAL_FETCH_PROVIDER_IDS[0]) {
+      this.fetchDelegateId = typeof provider.id === 'string' ? provider.id : this.fetchDelegateId;
+    }
+    this._info('fetch takeover patched official provider "' + String(provider.id) + '" (fallback mode)');
+    return true;
+  }
+
+  /** 恢复一个官方 fetch provider 的原方法。 */
+  _restoreFetchProvider(provider, saved) {
+    try {
+      if (saved.fetch === undefined) delete provider.fetch;
+      else Object.defineProperty(provider, 'fetch', saved.fetch);
+      if (saved.available === undefined) delete provider.available;
+      else Object.defineProperty(provider, 'available', saved.available);
+    } catch (error) {
+      this._warn('failed to restore official fetch provider "' + String(provider.id) + '": ' + describeError(error));
+    }
+  }
+
+  /** 恢复所有已替换的 fetch provider。 */
+  _restoreFetchAll() {
+    if (this.fetchPatches.size === 0) return false;
+    for (const [provider, saved] of [...this.fetchPatches]) this._restoreFetchProvider(provider, saved);
+    this.fetchPatches.clear();
+    return true;
+  }
+
   /** provider 对象当前是否仍在注册表里。 */
   _isRegistered(registry, provider) {
     for (const value of registry.values()) {
@@ -524,10 +825,35 @@ export class SearchTakeover {
       if (typeof provider.search !== 'function' || typeof provider.available !== 'function') continue;
       return {
         search: (request, signal) => provider.search(request, signal),
+        fetch: (request, signal) => this._delegateFetch(request, signal),
         available: () => provider.available() === true,
       };
     }
     return null;
+  }
+
+  /**
+   * 禁用态的官方 fetch 委托：与搜索同理，按当前 `fetchProvider` 选择、再按已知
+   * 官方 id 兜底。找不到可用对象时抛不可用（provider.fetch 会转成中性错误）。
+   * @private
+   */
+  _delegateFetch(request, signal) {
+    const fetchRegistry = fetchRegistryOf(this.web);
+    if (fetchRegistry == null) throw this._unavailableFetchError();
+    const selected = refValue(this.web?.config?.fetchProvider);
+    const preferred = typeof selected === 'string' && OFFICIAL_FETCH_PROVIDER_IDS.includes(selected)
+      ? selected
+      : this.fetchDelegateId;
+    const ids = preferred == null
+      ? OFFICIAL_FETCH_PROVIDER_IDS
+      : [preferred, ...OFFICIAL_FETCH_PROVIDER_IDS.filter((id) => id !== preferred)];
+    for (const id of ids) {
+      const provider = fetchRegistry.get(id);
+      if (provider == null || this.fetchPatches.has(provider)) continue;
+      if (typeof provider.fetch !== 'function' || typeof provider.available !== 'function') continue;
+      return provider.fetch(request, signal);
+    }
+    throw this._unavailableFetchError();
   }
 
   /** 注册表不可检查时，交给入口做一次配置同步（带防重入）。 */

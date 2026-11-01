@@ -58,6 +58,22 @@ export const DEFAULTS = {
  */
 
 /**
+ * 归一化抓取请求（与 DSH `WebFetchRequest` 同构，但核心库独立定义以避免依赖）。
+ * @typedef {Object} FetchRequest
+ * @property {string} url 要抓取的 HTTP(S) URL。
+ */
+
+/**
+ * 归一化抓取结果（与 DSH `WebFetchResult` 同构）。Tavily Extract 返回的
+ * `raw_content` 已是清洗后的 markdown/text，统一映射为 `body.kind: 'text'`。
+ * @typedef {Object} WebFetchResult
+ * @property {string} url 最终 URL（重定向后）。
+ * @property {number} statusCode HTTP 状态码。
+ * @property {{kind: 'html'|'text', content: string}} body 解码后的正文。
+ * @property {boolean} truncated 是否被截断。
+ */
+
+/**
  * 一个搜索 key 的静态描述。
  * @typedef {Object} KeySpec
  * @property {string} id 稳定唯一标识。

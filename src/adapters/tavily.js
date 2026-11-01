@@ -15,15 +15,17 @@ import { RateLimitError, ProviderHttpError } from '../core/errors.js';
 import { parseRetryAfter, rethrowIfAborted, discardBody } from '../core/http-utils.js';
 
 const TAVILY_ENDPOINT = 'https://api.tavily.com/search';
+const TAVILY_EXTRACT_ENDPOINT = 'https://api.tavily.com/extract';
 const TAVILY_USAGE_ENDPOINT = 'https://api.tavily.com/usage';
 const USER_AGENT = 'dsh-web-search-pool/0.2.0';
 
 export class TavilyAdapter {
   /**
-   * @param {{ endpoint?: string, usageEndpoint?: string, fetchImpl?: Function, retryAfterFallbackMs?: number }} [options]
+   * @param {{ endpoint?: string, extractEndpoint?: string, usageEndpoint?: string, fetchImpl?: Function, retryAfterFallbackMs?: number }} [options]
    */
   constructor(options = {}) {
     this.endpoint = options.endpoint ?? TAVILY_ENDPOINT;
+    this.extractEndpoint = options.extractEndpoint ?? TAVILY_EXTRACT_ENDPOINT;
     this.usageEndpoint = options.usageEndpoint ?? TAVILY_USAGE_ENDPOINT;
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
     this.retryAfterFallbackMs = options.retryAfterFallbackMs ?? 1_000;
@@ -147,6 +149,91 @@ export class TavilyAdapter {
       throw new ProviderHttpError(`Tavily returned an unprocessable body: ${String(error)}`, response.status, { cause: error });
     }
     return this._map(data);
+  }
+
+  /**
+   * 抓取单个 URL 的正文（Tavily `POST /extract`）。返回与 DSH `WebFetchResult`
+   * 同构的结果：`raw_content` 已是清洗后的 markdown/text，统一映射 `body.kind: 'text'`。
+   * URL 落在 `failed_results`（或既无 results 也无 failed_results）时按错误抛出，
+   * 由调用方换 key 或中性化；429 → RateLimitError（解析 Retry-After）。
+   * 认证用 Bearer 头（官方 Extract 端点现行推荐，与 `/usage` 一致）。
+   * @param {object} input
+   * @param {string} input.url 要抓取的 HTTP(S) URL。
+   * @param {string} input.apiKey
+   * @param {AbortSignal} [input.signal]
+   * @param {'basic'|'advanced'} [input.extractDepth] 默认 'basic'。
+   *   与搜索默认 advanced 不同：advanced 抓取按 2 credits/URL 计费，basic 按
+   *   1 credit/5 URL 计费，成本差约 10 倍，抓取是高频操作，默认取 basic。
+   * @param {'markdown'|'text'} [input.format] 默认 'markdown'（对模型可读且噪音更小）。
+   * @returns {Promise<import('../core/constants.js').WebFetchResult>}
+   */
+  async extract(input) {
+    const { url, apiKey, signal } = input;
+    let response;
+    try {
+      response = await this.fetchImpl(this.extractEndpoint, {
+        method: 'POST',
+        redirect: 'error',
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'user-agent': USER_AGENT,
+        },
+        body: JSON.stringify({
+          urls: [url],
+          extract_depth: input.extractDepth ?? 'basic',
+          format: input.format ?? 'markdown',
+        }),
+        ...(signal !== undefined ? { signal } : {}),
+      });
+    } catch (error) {
+      rethrowIfAborted(error, signal);
+      throw new ProviderHttpError(`Tavily extract request failed: ${String(error)}`, 0, { cause: error });
+    }
+
+    if (response.status === 429) {
+      await discardBody(response);
+      throw new RateLimitError('Tavily extract rate limited (HTTP 429)', parseRetryAfter(response, this.retryAfterFallbackMs));
+    }
+    if (!response.ok) {
+      await discardBody(response);
+      throw new ProviderHttpError(`Tavily extract error (HTTP ${response.status})`, response.status);
+    }
+
+    let data;
+    try {
+      data = await response.json();
+    } catch (error) {
+      rethrowIfAborted(error, signal);
+      throw new ProviderHttpError(`Tavily returned an unprocessable extract body: ${String(error)}`, response.status, { cause: error });
+    }
+    return this._mapExtract(data, url);
+  }
+
+  /**
+   * 把 Extract 响应映射成 fetch 结果。单 URL 请求：命中 `results` 即返回
+   * （`raw_content` 允许为空串——抓到但无正文是真实结果，不假造失败）；
+   * 否则取 `failed_results` 的原因抛 `ProviderHttpError`。
+   */
+  _mapExtract(data, requestedUrl) {
+    const results = Array.isArray(data.results) ? data.results : [];
+    const failed = Array.isArray(data.failed_results) ? data.failed_results : [];
+    const hit = results.find((r) => r != null && typeof r.raw_content === 'string');
+    if (hit != null) {
+      const finalUrl = typeof hit.url === 'string' && hit.url.length > 0 ? hit.url : requestedUrl;
+      return {
+        url: finalUrl,
+        statusCode: 200,
+        body: { kind: 'text', content: hit.raw_content },
+        truncated: false,
+      };
+    }
+    const failure = failed.find((f) => f != null);
+    const reason = failure != null && failure.error != null && String(failure.error).length > 0
+      ? String(failure.error)
+      : 'no content extracted';
+    throw new ProviderHttpError(`Tavily extract failed: ${reason}`, 0);
   }
 
   _map(data) {

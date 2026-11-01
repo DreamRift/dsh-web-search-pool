@@ -2,6 +2,34 @@
 
 All notable changes to this project.
 
+## [0.6.0] - 2026-11-01
+
+### Added
+- **接管 `ctx.web.fetch`（`web_fetch` 工具）**：0.5.0 的服务级接管从 `web.search`
+  扩展到 `web.fetch`（2026-11-01 依桌面版 0.2.1-rc.5 app.asar 源码核对）。
+  启用后 AI 仍调用同一个 `web_fetch` 工具，抓取走 Tavily Extract（`POST /extract`），
+  不再消耗 DeepSeek 平台的 Fetch API 额度；结果映射为 seam 同形的
+  `{ url, statusCode, body: { kind: 'text', content }, truncated }`。
+- **fetch 调度与门禁**：`SearchPoolProvider.fetch` 复用搜索的 key 池调度、限流、
+  熔断与 Tavily 额度门禁（额度门禁抽为 `_quotaGate`，search/fetch 共用）；抓取只走
+  Tavily key（Exa 的 /contents 未接），池里没有 Tavily key 时抓取返回不可用。
+- **fetch 独立开关与回退**：`fetchEnabled`（默认 true，关闭后 web.fetch 原样走宿主
+  fetch provider）与 `fetchFallbackToOfficial`（默认 false，语义与 `fallbackToOfficial`
+  对齐）；服务级 patch 不可行时按官方 fetch provider id（`deepseek-fetch-api` → `http`）
+  降级替换，禁用态委托同搜索模式。
+- **Tavily Extract 高级参数**：`providers.tavily.fetchDepth`（默认 **basic**）与
+  `fetchFormat`（默认 markdown）。抓取深度默认 basic 与搜索默认 advanced 不同：
+  advanced 抓取按 2 credits/URL 计费、basic 按 1 credit/5 URL 计费，成本差约 10 倍，
+  抓取是高频操作；basic 抓不到正文的 JS/反爬站点再改 advanced。
+- **`SearchPoolProvider` 构造期 `fetchImpl` 注入点**：与适配器层既有 `fetchImpl`
+  设计对齐，测试不再依赖全局 fetch 猴补丁（同进程多文件执行期会互相覆盖）。
+- 回归用例 18 个（`tests/search-pool-fetch.test.js`）：extract 映射/失败分类/429、
+  fetch 调度/额度门禁/URL 校验/禁用委托、takeover 启用/开关/回退/恢复。
+
+### Changed
+- `locale/{zh,en}.json` 卡片描述与 `cordis.patch.yml` 示例补 fetch 配置。
+
+## [0.5.1] - 2026-10-21
 ## [0.5.1] - 2026-10-21
 
 ### Fixed

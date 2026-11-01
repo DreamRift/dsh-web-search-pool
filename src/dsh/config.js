@@ -48,6 +48,14 @@ const tavilySpec = z.object({
   timeRange: z.union(['day', 'week', 'month', 'year', 'auto', 'off']).default('auto'),
   includeDomains: z.union([z.array(z.string()), z.const('auto'), z.const('off')]).default('auto'),
   excludeDomains: z.array(z.string()).default([]),
+  /**
+   * Extract 抓取深度。默认 'basic'，与搜索默认 advanced 不同：advanced 抓取按
+   * 2 credits/URL 计费、basic 按 1 credit/5 URL 计费，成本差约 10 倍，抓取是
+   * 高频操作；basic 已返回清洗后的 markdown，JS/反爬站点抓不到正文时再改 advanced。
+   */
+  fetchDepth: z.union(['basic', 'advanced']).default('basic'),
+  /** Extract 输出格式：markdown 对模型可读且噪音更小，text 保留原文段落。 */
+  fetchFormat: z.union(['markdown', 'text']).default('markdown'),
 });
 
 /** Exa 高级功能配置（同上）。 */
@@ -77,6 +85,18 @@ export const Config = z.object({
    * 「搜索暂时不可用」，不会察觉背后是 key 池。
    */
   fallbackToOfficial: z.boolean().default(false).volatile(),
+  /**
+   * 是否由本插件接管 `ctx.web.fetch`（`web_fetch` 工具）。
+   * 默认 true：与搜索一起接管；关闭后 web.fetch 原样走宿主 fetch provider
+   * （按 `web.fetchProvider` 配置选择）。抓取只走 Tavily key（Extract），
+   * 池里没有 Tavily key 时抓取不可用。
+   */
+  fetchEnabled: z.boolean().default(true).volatile(),
+  /**
+   * 池抓取不可用或失败时是否回退官方 fetch provider。默认 false，
+   * 语义与 `fallbackToOfficial` 对齐（启用即完全替代，不泄露供应商差异）。
+   */
+  fetchFallbackToOfficial: z.boolean().default(false).volatile(),
   providers: z.object({
     tavily: tavilySpec,
     exa: exaSpec,
@@ -142,6 +162,8 @@ export function resolveOptions(ctx, config) {
   return {
     enabled: config.enabled ?? true,
     fallbackToOfficial: config.fallbackToOfficial === true,
+    fetchEnabled: config.fetchEnabled ?? true,
+    fetchFallbackToOfficial: config.fetchFallbackToOfficial === true,
     available: entries.length > 0 && (config.enabled ?? true),
     entries,
     strategy: config.strategy ?? DEFAULTS.strategy,
@@ -162,6 +184,8 @@ export function resolveOptions(ctx, config) {
       timeRange: tavily.timeRange ?? 'auto',
       includeDomains: tavily.includeDomains ?? 'auto',
       excludeDomains: tavily.excludeDomains ?? [],
+      fetchDepth: tavily.fetchDepth ?? 'basic',
+      fetchFormat: tavily.fetchFormat ?? 'markdown',
     },
     /** Exa 高级功能原始配置（同上）。 */
     exaParams: {

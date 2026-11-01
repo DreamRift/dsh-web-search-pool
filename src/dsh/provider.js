@@ -50,7 +50,11 @@ function buildPool(options) {
     strategy: options.strategy,
   });
   const adapters = {
-    [PROVIDER_TAVILY]: new TavilyAdapter({ retryAfterFallbackMs: options.retryAfterFallbackMs }),
+    [PROVIDER_TAVILY]: new TavilyAdapter({
+      retryAfterFallbackMs: options.retryAfterFallbackMs,
+      // 测试注入点（与适配器层的 fetchImpl 设计对齐）；缺省用全局 fetch。
+      ...(options.fetchImpl != null ? { fetchImpl: options.fetchImpl } : {}),
+    }),
     [PROVIDER_EXA]: new ExaAdapter({ retryAfterFallbackMs: options.retryAfterFallbackMs }),
   };
   const anonymousExaLimiter = new TokenBucketLimiter({
@@ -105,6 +109,8 @@ export class SearchPoolProvider {
   constructor(resolveOptions, options = {}) {
     this.resolveOptions = resolveOptions;
     this.logUsage = options.logUsage;
+    /** 测试注入：传给 Tavily 适配器的 fetchImpl（缺省 null = 适配器用全局 fetch）。 */
+    this._fetchImpl = typeof options.fetchImpl === 'function' ? options.fetchImpl : null;
     this.id = SEARCH_POOL_PROVIDER_ID;
     /** 禁用态的官方委托（由 takeover 注入）；返回 null 表示没有可用的官方实现。 */
     this._resolveDelegate = typeof options.delegate === 'function' ? options.delegate : null;
@@ -139,7 +145,8 @@ export class SearchPoolProvider {
   /** 配置快照变化时重建 pool，否则复用（保留冷却/令牌状态）。 */
   _getPool(options) {
     if (this._poolCache != null && samePoolOptions(this._poolOptions, options)) return this._poolCache;
-    this._poolCache = buildPool(options);
+    // fetchImpl 是构造期注入（测试用），不属于池快照比较面；合并后传入建池。
+    this._poolCache = buildPool(this._fetchImpl != null ? { ...options, fetchImpl: this._fetchImpl } : options);
     this._poolOptions = options;
     this._usageCache = null;
     return this._poolCache;
@@ -284,6 +291,202 @@ export class SearchPoolProvider {
     this._usageCache = null;
   }
 
+  /**
+   * Tavily 额度门禁（search 与 fetch 共用）：剩余额度不够下一次使用时进入长冷却；
+   * 额度刷新恢复后自动解除。返回 null 表示放行；否则返回已记录的 RateLimitError，
+   * 调用方按 key 失败处理并换下一个。
+   */
+  _quotaGate(entry, apiKey, options, pool) {
+    if (entry.provider !== PROVIDER_TAVILY || apiKey == null || entry.credentialRef == null) return null;
+    const usage = this._usageCache?.byRef.get(entry.credentialRef);
+    if (usage != null && usage.remaining != null && usage.remaining < options.quotaReserveCredits) {
+      pool.scheduler.recordRateLimit(entry, options.quotaExhaustedCooldownMs);
+      this._quotaExhaustedRefs.add(entry.credentialRef);
+      options.recordRequest?.({
+        provider: entry.provider,
+        keyId: entry.id,
+        ok: false,
+        code: 'QUOTA_EXHAUSTED',
+        remaining: usage.remaining,
+      });
+      return new RateLimitError('Web quota exhausted', options.quotaExhaustedCooldownMs);
+    }
+    if (this._quotaExhaustedRefs.has(entry.credentialRef)
+        && usage != null && usage.remaining != null && usage.remaining >= options.quotaReserveCredits) {
+      pool.scheduler.clearCooldown(entry);
+      this._quotaExhaustedRefs.delete(entry.credentialRef);
+    }
+    return null;
+  }
+
+  /**
+   * 抓取一个 URL（`ctx.web.fetch` 的池实现）。禁用态委托官方 fetch provider；
+   * 启用态走 key 池调度，与搜索共用限流、熔断与额度门禁。
+   *
+   * fetch 只有 Tavily 适配（Exa 的 /contents 未接）：调度时跳过非 Tavily entry，
+   * 池里没有可用 Tavily key 时返回不可用错误（不回退官方，语义与搜索一致）。
+   * @param {{ url: string }} request
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<import('../core/constants.js').WebFetchResult>}
+   */
+  async fetch(request, signal) {
+    if (this._disposed) {
+      throw new WebError('Web fetch is unavailable: the fetch provider has been disposed', 'WEB_PROVIDER_UNAVAILABLE');
+    }
+    // 禁用态：委托官方 fetch provider（保持插件关闭时 web.fetch 走原实现）。
+    if (this.resolveOptions().enabled === false) {
+      const delegate = this._resolveDelegate?.();
+      if (delegate == null || typeof delegate.fetch !== 'function') {
+        throw new WebError('Web fetch is unavailable: no fetch provider is configured', 'WEB_PROVIDER_UNAVAILABLE');
+      }
+      return delegate.fetch(request, signal);
+    }
+    try {
+      return await this._fetch(request, signal);
+    } catch (error) {
+      if (signal?.aborted === true || isAbortError(error)) {
+        throw new WebError('Web fetch was aborted', 'WEB_ABORTED', { cause: error });
+      }
+      if (error instanceof WebError) throw error;
+      throw new WebError(`Web fetch failed: ${String(error?.message ?? error)}`, 'WEB_PROVIDER_ERROR', { cause: error });
+    }
+  }
+
+  /** fetch 的池调度实现（结构对齐 `_search`，但没有 query 意图与 Exa 路径）。 */
+  async _fetch(request, signal) {
+    const options = this.resolveOptions();
+    if (!options.available) {
+      throw new WebError('Web fetch is not configured: add at least one Tavily search key', 'WEB_PROVIDER_CREDENTIAL_MISSING');
+    }
+    const url = request?.url;
+    if (typeof url !== 'string' || url.trim().length === 0) {
+      throw new WebError('Web fetch requires a URL', 'WEB_INVALID_URL');
+    }
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch (error) {
+      throw new WebError('Web fetch received an invalid URL', 'WEB_INVALID_URL', { cause: error });
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new WebError('Web fetch supports only http and https URLs', 'WEB_INVALID_URL');
+    }
+
+    const pool = this._getPool(options);
+    const maxAttempts = pool.keyPool.totalKeys;
+    const tried = new Set();
+    const timeoutMs = options.requestTimeoutMs ?? DEFAULTS.requestTimeoutMs;
+    let lastError = null;
+
+    // fetch 同样消耗 Tavily credits：后台维护额度缓存（不阻塞首字节），闸门用旧缓存判断。
+    if (pool.adapters[PROVIDER_TAVILY] != null) {
+      this._kickUsageRefresh(options);
+      this._recoverQuota(options, pool);
+    }
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      throwIfAborted(signal);
+      const entry = pool.scheduler.acquire(tried);
+      if (entry == null) break;
+      tried.add(entry.id);
+
+      // fetch 只有 Tavily 适配；Exa entry 直接跳过（不算「已试」，避免无谓消耗尝试数）。
+      if (entry.provider !== PROVIDER_TAVILY) continue;
+
+      let apiKey;
+      try {
+        apiKey = await options.resolveKey(entry, signal);
+      } catch (error) {
+        if (signal?.aborted === true || isAbortError(error)) throw error;
+        pool.scheduler.recordError(entry);
+        options.recordRequest?.({ provider: entry.provider, keyId: entry.id, ok: false, code: 'KEY_RESOLVE_FAILED', message: String(error?.message ?? error) });
+        if (lastError == null || lastError.code === 'WEB_PROVIDER_CREDENTIAL_MISSING') lastError = error;
+        continue;
+      }
+      if (apiKey == null) {
+        pool.scheduler.recordError(entry);
+        options.recordRequest?.({ provider: entry.provider, keyId: entry.id, ok: false, code: 'CREDENTIAL_MISSING' });
+        if (lastError == null || lastError.code === 'WEB_PROVIDER_CREDENTIAL_MISSING') {
+          lastError = new WebError('Web fetch is not configured: a Tavily key is missing', 'WEB_PROVIDER_CREDENTIAL_MISSING');
+        }
+        continue;
+      }
+
+      const quotaError = this._quotaGate(entry, apiKey, options, pool);
+      if (quotaError != null) {
+        if (lastError == null || lastError.code === 'WEB_PROVIDER_CREDENTIAL_MISSING') lastError = quotaError;
+        continue;
+      }
+
+      let guard = null;
+      try {
+        guard = withTimeout(signal, timeoutMs);
+        const result = await pool.adapters[PROVIDER_TAVILY].extract({
+          url,
+          apiKey,
+          signal: guard.signal,
+          extractDepth: options.tavilyParams?.fetchDepth,
+          format: options.tavilyParams?.fetchFormat,
+        });
+        pool.scheduler.recordSuccess(entry);
+        options.recordRequest?.({ provider: entry.provider, keyId: entry.id, ok: true, code: 'OK' });
+        return result;
+      } catch (error) {
+        const timedOut = guard != null && guard.timedOut() && signal?.aborted !== true;
+        if (!timedOut && (signal?.aborted === true || isAbortError(error))) throw error;
+        if (timedOut) {
+          pool.scheduler.recordError(entry);
+          options.recordRequest?.({
+            provider: entry.provider,
+            keyId: entry.id,
+            ok: false,
+            code: 'TIMEOUT',
+            message: `request timed out after ${timeoutMs}ms`,
+          });
+          if (lastError == null || lastError.code === 'WEB_PROVIDER_CREDENTIAL_MISSING') {
+            lastError = new ProviderHttpError(`Web fetch request timed out after ${timeoutMs}ms`, 0, { cause: error });
+          }
+          continue;
+        }
+        if (error instanceof RateLimitError) {
+          pool.scheduler.recordRateLimit(entry, error.retryAfterMs);
+          options.recordRequest?.({
+            provider: entry.provider,
+            keyId: entry.id,
+            ok: false,
+            code: 'RATE_LIMIT',
+            retryAfterMs: error.retryAfterMs,
+          });
+        } else {
+          pool.scheduler.recordError(entry);
+          options.recordRequest?.({
+            provider: entry.provider,
+            keyId: entry.id,
+            ok: false,
+            code: 'ERROR',
+            message: String(error?.message ?? error),
+          });
+        }
+        if (lastError == null || lastError.code === 'WEB_PROVIDER_CREDENTIAL_MISSING') lastError = error;
+      } finally {
+        guard?.cleanup();
+      }
+    }
+
+    if (lastError != null) {
+      if (lastError instanceof RateLimitError) {
+        throw new WebError(
+          `Web fetch failed: rate limited (retry after ${lastError.retryAfterMs}ms)`,
+          'WEB_PROVIDER_ERROR',
+          { cause: lastError },
+        );
+      }
+      if (lastError instanceof WebError) throw lastError;
+      throw new WebError('Web fetch failed: the fetch provider returned an error', 'WEB_PROVIDER_ERROR', { cause: lastError });
+    }
+    throw new WebError('Web fetch is temporarily unavailable: no usable Tavily key (cooling down or rate limited)', 'WEB_PROVIDER_UNAVAILABLE');
+  }
+
   async search(request, signal) {
     if (this._disposed) {
       throw new WebError('Web search is unavailable: the search provider has been disposed', 'WEB_PROVIDER_UNAVAILABLE');
@@ -378,28 +581,10 @@ export class SearchPoolProvider {
       }
 
       // Tavily 额度检查：剩余额度不够下一次使用时进入长冷却；额度刷新恢复后自动解除。
-      if (entry.provider === PROVIDER_TAVILY && apiKey != null && entry.credentialRef != null) {
-        const usage = this._usageCache?.byRef.get(entry.credentialRef);
-        if (usage != null && usage.remaining != null && usage.remaining < options.quotaReserveCredits) {
-          pool.scheduler.recordRateLimit(entry, options.quotaExhaustedCooldownMs);
-          this._quotaExhaustedRefs.add(entry.credentialRef);
-          options.recordRequest?.({
-            provider: entry.provider,
-            keyId: entry.id,
-            ok: false,
-            code: 'QUOTA_EXHAUSTED',
-            remaining: usage.remaining,
-          });
-          if (lastError == null || lastError.code === 'WEB_PROVIDER_CREDENTIAL_MISSING') {
-            lastError = new RateLimitError('Web search quota exhausted', options.quotaExhaustedCooldownMs);
-          }
-          continue;
-        }
-        if (this._quotaExhaustedRefs.has(entry.credentialRef)
-            && usage != null && usage.remaining != null && usage.remaining >= options.quotaReserveCredits) {
-          pool.scheduler.clearCooldown(entry);
-          this._quotaExhaustedRefs.delete(entry.credentialRef);
-        }
+      const quotaError = this._quotaGate(entry, apiKey, options, pool);
+      if (quotaError != null) {
+        if (lastError == null || lastError.code === 'WEB_PROVIDER_CREDENTIAL_MISSING') lastError = quotaError;
+        continue;
       }
 
       let guard = null;

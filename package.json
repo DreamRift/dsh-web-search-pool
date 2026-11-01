@@ -1,8 +1,8 @@
 {
   "name": "dsh-web-search-pool",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "private": false,
-  "description": "Multi-key, multi-provider web search pool for DeepSeek Harness",
+  "description": "Multi-key, multi-provider web search and fetch (Tavily + Exa) for DeepSeek Harness",
   "type": "module",
   "main": "src/dsh/index.js",
   "engines": {

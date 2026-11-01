@@ -17,9 +17,20 @@
         # 池不可用/全部 key 失败时是否回退官方搜索。默认 false = 启用即完全替代；
         # 回退时模型看到的仍是同一个 web_search 工具，只是结果来自官方。
         fallbackToOfficial: false
+        # 0.6.0 起 web_fetch（web_fetch 工具）也由本插件接管（Tavily Extract）。
+        # 关闭后 web.fetch 原样走宿主 fetch provider（按 web.fetchProvider 配置）。
+        fetchEnabled: true
+        # 池抓取不可用/失败时是否回退官方 fetch provider。默认 false，
+        # 语义与 fallbackToOfficial 对齐（启用即完全替代）。
+        fetchFallbackToOfficial: false
         providers:
           tavily:
             keys: []
+            # Extract 抓取深度/格式。默认 basic + markdown：advanced 按 2 credits/URL、
+            # basic 按 1 credit/5 URL 计费，成本差约 10 倍；basic 抓不到正文的
+            # JS/反爬站点再改 advanced。
+            fetchDepth: basic
+            fetchFormat: markdown
           exa:
             keys: []
         strategy: weighted-round-robin
