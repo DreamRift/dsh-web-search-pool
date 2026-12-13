@@ -50,7 +50,7 @@ web_search / web_fetch
 - API key 仅以 DSH credentials 引用（环境变量名）保存，不进入 `cordis.patch.yml`、日志或 Git。
 - `fallbackToOfficial` / `fetchFallbackToOfficial` 默认关闭：启用插件即完全替代对应能力，
   失败时返回中性的「暂不可用」错误，不向模型暴露供应商实现细节。
-- 发布前可用 `scripts/privacy-scan.mjs` 扫描历史快照中的个人路径、邮箱与真实 key。
+- 发布前会扫描历史快照，确认没有个人路径、邮箱或真实 key 被提交。
 
 ## 开发
 
