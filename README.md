@@ -1,5 +1,7 @@
 # dsh-web-search-pool
 
+GitHub：<https://github.com/DreamRift/dsh-web-search-pool>
+
 为 DeepSeek Harness（DSH）提供 Tavily / Exa 多 key 网页搜索与抓取。插件在运行时接管
 `ctx.web.search` / `ctx.web.fetch`，模型仍然使用 `web_search` / `web_fetch`，但请求走
 自己的 key 池：按 RPM 调度、失败切换、429 冷却与 Tavily 月度额度门禁，不消耗 DeepSeek
