@@ -142,6 +142,26 @@ export class SearchPoolProvider {
     return options.available;
   }
 
+  /** `WebSearchProvider.ready`：与 available 同义的本地检查，供 DSH 0.3.0 的工具就绪门使用。 */
+  ready() {
+    return this.available();
+  }
+
+  /**
+   * fetch 的本地可用性检查。fetch 只接了 Tavily Extract：
+   * 池里至少有一个 Tavily entry 才算可用（Exa-only 池对 fetch 不可用）。
+   */
+  fetchAvailable() {
+    if (this._disposed) return false;
+    const options = this.resolveOptions();
+    if (options.enabled === false) {
+      const delegate = this._resolveDelegate?.();
+      return delegate != null && delegate.available() === true;
+    }
+    return options.available === true
+      && (options.entries ?? []).some((entry) => entry.provider === PROVIDER_TAVILY);
+  }
+
   /** 配置快照变化时重建 pool，否则复用（保留冷却/令牌状态）。 */
   _getPool(options) {
     if (this._poolCache != null && samePoolOptions(this._poolOptions, options)) return this._poolCache;

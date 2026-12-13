@@ -1,24 +1,58 @@
 # dsh-web-search-pool
 
-为 DSH 提供 Tavily / Exa 多 key 搜索与抓取：按限流调度、失败切换及额度门禁；支持 Exa 匿名通道。密钥仅以凭据引用保存，不写入设置和日志。
+为 DeepSeek Harness（DSH）提供 Tavily / Exa 多 key 网页搜索与抓取。插件在运行时接管
+`ctx.web.search` / `ctx.web.fetch`，模型仍然使用 `web_search` / `web_fetch`，但请求走
+自己的 key 池：按 RPM 调度、失败切换、429 冷却与 Tavily 月度额度门禁，不消耗 DeepSeek
+官方搜索 / Fetch API 额度。
 
-0.5.0 起，开启「搜索 Key 池」即在运行时接管 `ctx.web.search`：AI 仍调用同一个 `web_search` 工具，但请求不再走 DeepSeek 官方 API key，也不依赖 `web.searchProvider` 配置（不会被 profile patch 或官方设置页覆盖）。0.6.0 起同一模式接管 `ctx.web.fetch`（`web_fetch` 工具走 Tavily Extract，不再消耗 DeepSeek 平台的 Fetch API 额度；抓取深度默认 basic，`fetchDepth: advanced` 可开）。池不可用时默认不回退官方，返回中性的「暂不可用」错误，模型不会感知背后的供应商。
+## 功能
 
-适配基线为 DSH 0.1.7-rc.2、0.2.0-rc.1 与 0.2.1-rc.2（0.5.0 依桌面版 app.asar 源码核对 + 本机实测）；不要据此推定所有后续宿主兼容。当前包版本、peer 范围和命令以 [package.json](package.json) 为准。
+- Tavily / Exa 多 key 池，支持按供应商优先级加权轮询或最少使用调度
+- 单次搜索内每个 key 只尝试一次，5xx / 超时 / 429 自动换 key、换供应商
+- 搜索高级参数：`answer`、`advanced` 深度、主题、时间范围、域名过滤；`auto` 可按查询语义落定
+- `web_fetch` 走 Tavily Extract，默认 `basic` 深度控制成本
+- Exa 匿名免费层（不填 key 即用，全局 1 次/秒）
+- 密钥只通过 DSH credentials 以环境变量引用保存，不写入设置、日志或仓库
+- 可逆接管：关闭插件或卸载后恢复宿主原有搜索 / 抓取实现
 
-## 按任务读取
+## 兼容性
 
-| 需要 | 入口 |
-|---|---|
-| 安装、配置、升级、回滚或排障 | [安装与升级](docs/安装与升级.md) |
-| 调度策略、Bundle、设置与凭据机制 | [架构与机制](docs/架构与机制.md) |
-| 改入口、事件、宿主适配或发布 | [开发规范与事故复盘](docs/开发规范与事故复盘.md) |
-| 查已发布变更 | [CHANGELOG](CHANGELOG.md) |
+适配 DSH `0.1.7+ / 0.2.0+ / 0.3.0+`，当前实测基线为桌面版 `0.3.0-rc.1`。
+兼容范围以 `package.json` 的 `engines.dsh` 与 peer 声明为准；新宿主版本需要重新核对
+实际契约，不按版本号大小推定兼容。
+
+## 安装
+
+插件已发布到 npm：<https://www.npmjs.com/package/dsh-web-search-pool>。
+
+- 桌面版：**设置 → 插件 → 安装**，输入 `dsh-web-search-pool@0.7.1`（省略 `@版本` 即最新版）。
+- CLI profile：`dsh plugin --profile <profile> add dsh-web-search-pool@0.7.1`。
+
+安装后在插件页打开 `dsh-web-search-pool` → `web-search-pool` 行 →「配置」，添加
+Tavily / Exa 的凭据引用（如 `TAVILY_API_KEY_1`）并在 DSH 凭据中写入密钥即可。
+
+## 工作方式
+
+```text
+web_search / web_fetch
+  └─ ctx.web.search / ctx.web.fetch（运行时可逆 wrapper）
+       ├─ enabled → SearchPoolProvider（多 key 调度 + Tavily / Exa 适配）
+       └─ disabled → 宿主原 provider
+```
+
+插件同时接管 DSH 0.3.0 的 `ctx.web.searchReady` / `fetchReady`，确保池可用时工具对 Agent
+可见；`fetchReady` 只认 Tavily（Extract 未接 Exa）。
+
+## 安全
+
+- API key 仅以 DSH credentials 引用（环境变量名）保存，不进入 `cordis.patch.yml`、日志或 Git。
+- `fallbackToOfficial` / `fetchFallbackToOfficial` 默认关闭：启用插件即完全替代对应能力，
+  失败时返回中性的「暂不可用」错误，不向模型暴露供应商实现细节。
+- 发布前可用 `scripts/privacy-scan.mjs` 扫描历史快照中的个人路径、邮箱与真实 key。
 
 ## 开发
 
-在本项目目录运行 `npm run test:local`，或按改动运行对应测试。`npm pack --dry-run` 用于包内容检查。
+源码、测试与详细机制文档随 npm 包发布；开发检查、升级适配记录与排障说明见包内 `docs/`。
+运行 `npm run test:local` 执行本地测试。
 
-真实宿主 E2E 是单独验证，不是日常文档检查；使用真实凭据及联网选项前先核对 [安装与升级](docs/安装与升级.md) 中的副作用。不要把旧测试计数当作当前通过记录。
-
-[MIT License](LICENSE)。
+[MIT License](LICENSE)

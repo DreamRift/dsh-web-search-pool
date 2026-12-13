@@ -31,6 +31,10 @@
  * / `deepseek-official`）。若连 provider 注册表也不可检查，再降级为配置同步
  * （`onFallbackSync`，由入口注入 loader.update）。
  *
+ * 0.7.1（DSH 0.3.0-rc.1）：`dsh-tool-web` 用 `web.searchReady` / `fetchReady`
+ * 决定 Agent 是否看到工具，因此同一实例上的这两个方法也做可逆接管；fetch
+ * 就绪判断只认 Tavily（Extract 未接 Exa）。
+ *
  * @module dsh-web-search-pool/takeover
  */
 
@@ -113,6 +117,8 @@ export class SearchTakeover {
     this.patches = new Map();
     /** @type {Map<object, { fetch: PropertyDescriptor|undefined, available: PropertyDescriptor|undefined }>} */
     this.fetchPatches = new Map();
+    /** @type {Map<string, { descriptor: PropertyDescriptor|undefined, original: Function, patched: Function }>} `searchReady` / `fetchReady` 服务方法补丁。 */
+    this.readyPatches = new Map();
     /** 降级路径记录的官方 fetch provider id。 */
     this.fetchDelegateId = null;
     /** 被冻结/不可 patch 的对象，避免每次 sync 重试刷屏。 */
@@ -151,8 +157,10 @@ export class SearchTakeover {
     if (web !== this.web) {
       this.detach();
       this.web = web;
-      this._register(web);
       this._install(web);
+      // 先装 search/searchReady 补丁，再注册 provider：provider 注册会触发
+      // web/providers-changed，tool-web 在这时重查 searchReady，必须已经走本插件。
+      this._register(web);
       return true;
     }
     if (this.servicePatch == null && this.patches.size === 0) this._install(web);
@@ -179,7 +187,9 @@ export class SearchTakeover {
     this.mode = 'registry';
     const fetchRegistry = fetchRegistryOf(this.web);
     const changedSearch = this._syncRegistry(registry);
-    const changedFetch = fetchRegistry != null ? this._syncFetchRegistry(fetchRegistry) : false;
+    const changedFetch = fetchRegistry != null && this.fetchServicePatch == null
+      ? this._syncFetchRegistry(fetchRegistry)
+      : false;
     return changedSearch || changedFetch;
   }
 
@@ -219,7 +229,7 @@ export class SearchTakeover {
     this.fetchEnabled = next;
     if (this.mode === 'registry') {
       const fetchRegistry = fetchRegistryOf(this.web);
-      if (fetchRegistry != null) this._syncFetchRegistry(fetchRegistry);
+      if (fetchRegistry != null && this.fetchServicePatch == null) this._syncFetchRegistry(fetchRegistry);
     }
   }
 
@@ -255,16 +265,23 @@ export class SearchTakeover {
 
   /** 优先服务级接管（search 与 fetch 各自独立 patch）；不可行时退回 provider 级；再不行退回配置同步。 */
   _install(web) {
-    if (this._patchService(web)) {
+    const searchPatched = this._patchService(web);
+    // fetch 与 search 独立：search 不可 patch 时，fetch 仍可走服务级接管。
+    const fetchPatched = this._patchFetchService(web);
+    if (searchPatched) {
       this.mode = 'service';
-      // fetch patch 独立于 search：失败只影响 fetch，不影响 search 接管状态。
-      this._patchFetchService(web);
       return;
     }
     const registry = searchRegistryOf(web);
     if (registry != null) {
       this.mode = 'registry';
+      this._patchReadyService(web, 'searchReady', 'search');
       this._syncRegistry(registry);
+      const fetchRegistry = fetchRegistryOf(web);
+      if (fetchRegistry != null && fetchPatched === false) {
+        this._patchReadyService(web, 'fetchReady', 'fetch');
+        this._syncFetchRegistry(fetchRegistry);
+      }
       return;
     }
     this.mode = 'config';
@@ -299,6 +316,7 @@ export class SearchTakeover {
       return false;
     }
     this.servicePatch = { descriptor, original, patched };
+    this._patchReadyService(web, 'searchReady', 'search');
     this._info('takeover installed at web.search (provider-id agnostic)');
     return true;
   }
@@ -333,6 +351,7 @@ export class SearchTakeover {
       return false;
     }
     this.fetchServicePatch = { descriptor, original, patched };
+    this._patchReadyService(web, 'fetchReady', 'fetch');
     this._info('fetch takeover installed at web.fetch');
     return true;
   }
@@ -343,6 +362,7 @@ export class SearchTakeover {
     const { descriptor } = this.fetchServicePatch;
     const web = this.web;
     this.fetchServicePatch = null;
+    this._restoreReady('fetchReady');
     if (web == null) return;
     try {
       if (descriptor === undefined) delete web.fetch;
@@ -358,6 +378,7 @@ export class SearchTakeover {
     const { descriptor } = this.servicePatch;
     const web = this.web;
     this.servicePatch = null;
+    this._restoreReady('searchReady');
     if (web == null) return;
     try {
       if (descriptor === undefined) delete web.search;
@@ -365,6 +386,70 @@ export class SearchTakeover {
     } catch (error) {
       this._warn('failed to restore web.search: ' + describeError(error));
     }
+  }
+
+  /**
+   * 接管 `web.searchReady` / `web.fetchReady`（DSH 0.3.0 起 tool-web 用它们
+   * 决定 Agent 是否看到 web_search / web_fetch）。没有该方法的旧宿主直接跳过。
+   * 补丁只做本地可用性判断，不发网络。
+   * @param {object} web web 服务实例。
+   * @param {'searchReady'|'fetchReady'} method 方法名。
+   * @param {'search'|'fetch'} capability 能力。
+   */
+  _patchReadyService(web, method, capability) {
+    if (this.readyPatches.has(method)) return;
+    const original = web[method];
+    if (typeof original !== 'function') return;
+    const descriptor = Object.getOwnPropertyDescriptor(web, method);
+    const self = this;
+    const patched = function ready(llmProvider) {
+      return self._readyPath(capability, () => original.call(web, llmProvider));
+    };
+    try {
+      Object.defineProperty(web, method, {
+        configurable: true,
+        writable: true,
+        value: patched,
+      });
+    } catch (error) {
+      this._warn('web.' + method + ' is not patchable; tool readiness stays on the host provider: ' + describeError(error));
+      return;
+    }
+    this.readyPatches.set(method, { descriptor, original, patched });
+    this._info('takeover installed at web.' + method);
+  }
+
+  /** 恢复一个 readiness 方法（原型方法或原有 own descriptor）。 */
+  _restoreReady(method) {
+    const saved = this.readyPatches.get(method);
+    if (saved == null) return;
+    this.readyPatches.delete(method);
+    const web = this.web;
+    if (web == null) return;
+    try {
+      if (saved.descriptor === undefined) delete web[method];
+      else Object.defineProperty(web, method, saved.descriptor);
+    } catch (error) {
+      this._warn('failed to restore web.' + method + ': ' + describeError(error));
+    }
+  }
+
+  /**
+   * 就绪门：启用且池可用时返回 true；池不可用时委托宿主的原判断
+   * （保持宿主对官方 provider 的凭据/选择语义）。
+   * @param {'search'|'fetch'} capability 能力。
+   * @param {() => boolean|Promise<boolean>} original 宿主原方法。
+   * @returns {boolean|Promise<boolean>}
+   */
+  _readyPath(capability, original) {
+    if (this.enabled !== true) return original();
+    if (capability === 'fetch') {
+      if (this.fetchEnabled !== true) return original();
+      if (this._fetchPoolAvailable()) return true;
+      return original();
+    }
+    if (this._poolAvailable()) return true;
+    return original();
   }
 
   // ── 搜索路径 ──────────────────────────────────────────────────────────────
@@ -513,6 +598,17 @@ export class SearchTakeover {
   _poolAvailable() {
     try {
       return this.provider.available() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** fetch 的池可用性检查（只认 Tavily；provider 异常按不可用处理）。 */
+  _fetchPoolAvailable() {
+    try {
+      return (typeof this.provider.fetchAvailable === 'function'
+        ? this.provider.fetchAvailable()
+        : this.provider.available()) === true;
     } catch {
       return false;
     }

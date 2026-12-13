@@ -1,4 +1,4 @@
-# dsh-web-search-pool Bundle patch for DeepSeek Harness (0.1.7+ / 0.2.0+).
+# dsh-web-search-pool Bundle patch for DeepSeek Harness (0.1.7+ / 0.2.0+ / 0.3.0+).
 #
 # 0.5.0（2026-10-19）起本 patch **不再改写官方 'web' 行**。
 # 官方搜索的接管发生在运行时（src/dsh/takeover.js 直接替换 ctx.web.search），
