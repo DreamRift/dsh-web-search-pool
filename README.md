@@ -57,4 +57,10 @@ web_search / web_fetch
 源码、测试与详细机制文档随 npm 包发布；开发检查、升级适配记录与排障说明见包内 `docs/`。
 运行 `npm run test:local` 执行本地测试。
 
+## 发布
+
+每次发布同时更新 npm 包（`npm publish --access public`）与 GitHub 仓库 `main`。
+GitHub 仓库只保留运行必需文件（`src/`、`locale/`、`cordis.patch.yml`、`package.json`、
+`LICENSE`、`README.md`），详细文档、测试与发布脚本随 npm 包发布。
+
 [MIT License](LICENSE)
