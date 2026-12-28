@@ -17,6 +17,17 @@
  * - `ctx.remote.credentials` describe/set 与转发事件 `credentials/reference-updated`
  *   仍在 0.2.0 的 api-remotes 白名单内；`dsh.client.inject` 三包到达顺序不变。
  *
+ * 0.4.0 复核（2026-12-28，依据桌面版 0.4.0-rc.1 app.asar 与
+ * `@deepseek-ai/dsh-client-ui-settings-web-search@0.4.0-rc.1` 同构比对）：
+ * - `plugins.row.config` keyed slot（key 仍为 `<包名>#<行 id>`）、`ctx.configForms`
+ *   （`get` / `whileServed` / `mutate(ops, revision)`）与 `ctx.remote.credentials`
+ *   describe/set、转发事件 `credentials/reference-updated` 全部保留；
+ * - Cordis 关联服务键改冒号（v0.4.0-alpha.1）：`remote:credentials` 取代
+ *   `remote.credentials`。静态 `exports.inject` 只声明跨版本稳定的服务，
+ *   `apply` 内按宿主实际提供的键 scoped inject：0.4 用冒号键，旧线继续用点号键
+ *   （0.4 的运行时会静默把旧点号键规范化为冒号键）。属性访问仍是
+ *   `rctx.remote.credentials`，不变。
+ *
  * 0.1.7 适配（2026-09-25，依据桌面版 0.1.7-rc.2 源码与官方
  * `@deepseek-ai/dsh-client-ui-settings-web-search` 同构写法）：
  * - 插件配置入口从 **`settings.plugin.item` keyed slot**（rc.7/0.1.2）改为
@@ -165,7 +176,8 @@ window.__ModuleLoader__.load({
 
     /**
      * 0.1.7 的领域 API：Typert Remote `ctx.remote.credentials`。
-     * 命名空间是 cordis 服务 `remote.credentials`，必须在 inject 里声明才能访问。
+     * 命名空间是 cordis 关联服务 `remote:credentials`（0.4 起；旧宿主为
+     * `remote.credentials`），必须在 inject 里声明才能访问。
      * @param {object} rctx 已注入 remote 命名空间的上下文。
      */
     function makeCredentialsApi(rctx) {
@@ -659,8 +671,19 @@ window.__ModuleLoader__.load({
     function apply(ctx) {
       Card.ctx = ctx;
       Card.scope = ctx.configForms.get(SETTINGS_NS);
-      // remote 命名空间（cordis 服务 `remote.credentials`）必须显式 inject 才能访问。
-      ctx.inject(["remote", "remote.credentials"], function (rctx) {
+      // 关联服务键在 0.4 改为 `remote:credentials`；旧 Cordis 只认 `remote.credentials`。
+      // 宿主已提供冒号键时用新键，否则用点号键——0.4 的兼容层会把点号规范化为冒号，
+      // 所以服务尚未挂载时走点号分支在新旧宿主都能等到它。
+      var credentialKey = "remote.credentials";
+      try {
+        if (typeof ctx.get === "function" && ctx.get("remote:credentials") != null) {
+          credentialKey = "remote:credentials";
+        }
+      } catch (e) {
+        credentialKey = "remote.credentials";
+      }
+      // remote 命名空间（cordis 关联服务）必须显式 inject 才能访问；属性访问保持点号。
+      ctx.inject(["remote", credentialKey], function (rctx) {
         Card.remoteCtx = rctx;
         Card.api = makeCredentialsApi(rctx);
       });
@@ -677,7 +700,8 @@ window.__ModuleLoader__.load({
     }
 
     exports.apply = apply;
-    exports.inject = ["slots", "remote", "remote.credentials", "configForms"];
+    // 只声明跨版本稳定的服务；remote:credentials 在 apply 内按宿主键名 scoped inject。
+    exports.inject = ["slots", "remote", "configForms"];
     return module.exports;
   }
 });

@@ -19,7 +19,7 @@ GitHub：<https://github.com/DreamRift/dsh-web-search-pool>
 
 ## 兼容性
 
-适配 DSH `0.1.7+ / 0.2.0+ / 0.3.0+`，当前实测基线为桌面版 `0.3.0-rc.1`。
+适配 DSH `0.1.7+ / 0.2.0+ / 0.3.0+ / 0.4.0+`，当前实测基线为桌面版 `0.4.0-rc.1`。
 兼容范围以 `package.json` 的 `engines.dsh` 与 peer 声明为准；新宿主版本需要重新核对
 实际契约，不按版本号大小推定兼容。
 
@@ -27,8 +27,8 @@ GitHub：<https://github.com/DreamRift/dsh-web-search-pool>
 
 插件已发布到 npm：<https://www.npmjs.com/package/dsh-web-search-pool>。
 
-- 桌面版：**设置 → 插件 → 安装**，输入 `dsh-web-search-pool@0.7.1`（省略 `@版本` 即最新版）。
-- CLI profile：`dsh plugin --profile <profile> add dsh-web-search-pool@0.7.1`。
+- 桌面版：**设置 → 插件 → 安装**，输入 `dsh-web-search-pool@0.8.0`（省略 `@版本` 即最新版）。
+- CLI profile：`dsh plugin --profile <profile> add dsh-web-search-pool@0.8.0`。
 
 安装后在插件页打开 `dsh-web-search-pool` → `web-search-pool` 行 →「配置」，添加
 Tavily / Exa 的凭据引用（如 `TAVILY_API_KEY_1`）并在 DSH 凭据中写入密钥即可。
@@ -42,8 +42,9 @@ web_search / web_fetch
        └─ disabled → 宿主原 provider
 ```
 
-插件同时接管 DSH 0.3.0 的 `ctx.web.searchReady` / `fetchReady`，确保池可用时工具对 Agent
-可见；`fetchReady` 只认 Tavily（Extract 未接 Exa）。
+插件同时接管 DSH 0.3.0 起的 `ctx.web.searchReady` / `fetchReady`，确保池可用时工具对 Agent
+可见；`fetchReady` 只认 Tavily（Extract 未接 Exa）。0.8.0 起兼容 DSH 0.4 的
+`remote:credentials` 关联服务键，同时保留旧线的 `remote.credentials` 回退。
 
 ## 安全
 
