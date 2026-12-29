@@ -45,6 +45,8 @@
 import { Config, resolveOptions } from './config.js';
 import { SearchPoolProvider, SEARCH_POOL_PROVIDER_ID } from './provider.js';
 import { SearchTakeover, OFFICIAL_SEARCH_PROVIDER_IDS } from './takeover.js';
+import { UsageService } from './usage.js';
+import { registerSurface } from './surface.js';
 
 export { Config, resolveOptions };
 export { SearchPoolProvider, SEARCH_POOL_PROVIDER_ID };
@@ -84,11 +86,24 @@ function refValue(field) {
   return field != null && typeof field.get === 'function' ? field.get() : field;
 }
 
+/** 递归解包 Ref（新配置里 `providers` 是普通对象，其子字段才是 volatile Ref）。 */
+function plainValue(field) {
+  const raw = refValue(field);
+  if (Array.isArray(raw)) return raw.map(plainValue);
+  if (raw != null && typeof raw === 'object') {
+    const out = {};
+    for (const [key, value] of Object.entries(raw)) out[key] = plainValue(value);
+    return out;
+  }
+  return raw;
+}
+
 /** 把 fiber config（volatile 为 Ref）投影成 resolveOptions 需要的纯值快照。 */
 function snapshotConfig(config) {
-  const providers = refValue(config?.providers) ?? {};
+  const providers = plainValue(config?.providers) ?? {};
   return {
     enabled: refValue(config?.enabled) ?? true,
+    searchEnabled: refValue(config?.searchEnabled) ?? true,
     fallbackToOfficial: refValue(config?.fallbackToOfficial) === true,
     fetchEnabled: refValue(config?.fetchEnabled) ?? true,
     fetchFallbackToOfficial: refValue(config?.fetchFallbackToOfficial) === true,
@@ -180,7 +195,22 @@ function createFallbackSync(ctx) {
  * @returns {() => void} dispose：插件停止时恢复官方 provider 并释放状态。
  */
 export function apply(ctx, config) {
-  const provider = new SearchPoolProvider(() => resolveOptions(ctx, snapshotConfig(config)), {
+  /**
+   * 本地请求计数的唯一埋点：provider 的全部尝试最终都经过 options.recordRequest，
+   * 这里在保留原日志回调的同时汇入 UsageService（USAGE_* 元记录由 usage 侧过滤）。
+   */
+  let usage = null;
+  const provider = new SearchPoolProvider(() => {
+    const options = resolveOptions(ctx, snapshotConfig(config));
+    const record = options.recordRequest;
+    return {
+      ...options,
+      recordRequest: (recorded) => {
+        usage?.recordRequest(recorded);
+        record?.(recorded);
+      },
+    };
+  }, {
     // 0.1.7：额度快照不再走 settings（会落盘进 profile patch），改为日志观测。
     logUsage: (snapshot, diagnostic) => {
       const summary = snapshot == null
@@ -190,9 +220,18 @@ export function apply(ctx, config) {
     },
   });
 
+  usage = new UsageService({
+    getOptions: () => resolveOptions(ctx, snapshotConfig(config)),
+    getConfig: () => snapshotConfig(config),
+    provider,
+    ctx,
+    logger: ctx.logger,
+  });
+
   const fallbackSync = createFallbackSync(ctx);
   const takeover = new SearchTakeover(provider, {
     enabled: refValue(config?.enabled) ?? true,
+    searchEnabled: refValue(config?.searchEnabled) ?? true,
     fallbackToOfficial: refValue(config?.fallbackToOfficial) === true,
     fetchEnabled: refValue(config?.fetchEnabled) ?? true,
     fetchFallbackToOfficial: refValue(config?.fetchFallbackToOfficial) === true,
@@ -213,7 +252,7 @@ export function apply(ctx, config) {
     ctx.logger?.info?.('search-pool takeover active (mode=registry, ids=' + OFFICIAL_SEARCH_PROVIDER_IDS.join(',') + ')');
   } else {
     // 宿主没有可检查的 searchProviders：降级到配置同步。
-    fallbackSync(takeover.enabled);
+    fallbackSync(takeover.enabled && takeover.searchEnabled);
     ctx.logger?.warn?.('search-pool takeover: web service is not inspectable; using config sync fallback');
   }
 
@@ -233,6 +272,7 @@ export function apply(ctx, config) {
   const onVolatileUpdate = () => {
     const next = snapshotConfig(config);
     takeover.setEnabled(next.enabled);
+    takeover.setSearchEnabled(next.searchEnabled);
     takeover.setFallbackToOfficial(next.fallbackToOfficial);
     takeover.setFetchEnabled(next.fetchEnabled);
     takeover.setFetchFallbackToOfficial(next.fetchFallbackToOfficial);
@@ -256,6 +296,40 @@ export function apply(ctx, config) {
   provider.refreshUsage(resolveOptions(ctx, snapshotConfig(config))).catch((error) => {
     ctx.logger?.warn?.('search-pool: initial Tavily usage refresh failed: ' + String(error?.message ?? error));
   });
+  // 预取用量快照（含 Serper/Firecrawl 额度接口；与上面的 Tavily 刷新共享单飞）。
+  usage.snapshot().catch((error) => {
+    ctx.logger?.warn?.('search-pool: initial usage snapshot failed: ' + String(error?.message ?? error));
+  });
+
+  /** 写回插件行配置：仅当宿主 loader 可定位到本插件行时可用（否则恢复接口返回 503）。 */
+  const applyConfig = async (nextConfig) => {
+    const loader = ctx.get?.('loader');
+    let rowId = ctx.fiber?.entry?.id;
+    if (rowId == null && loader != null && typeof loader.locate === 'function' && ctx.fiber != null) {
+      try { rowId = loader.locate(ctx.fiber); } catch { rowId = undefined; }
+    }
+    if (loader == null || typeof loader.update !== 'function' || rowId == null) {
+      throw new Error('loader row for web-search-pool is unavailable');
+    }
+    await loader.update(rowId, { config: nextConfig });
+  };
+
+  // 用量与备份 JSON API：宿主提供 webServer 时才挂载；无头 profile 静默降级。
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['webServer'], (webCtx) => {
+      webCtx.effect(() => {
+        const surface = registerSurface({
+          webServer: webCtx.webServer,
+          ctx,
+          usage,
+          readConfig: () => snapshotConfig(config),
+          applyConfig,
+          logger: ctx.logger,
+        });
+        return () => surface.unregister();
+      }, 'dsh-web-search-pool: usage and backup API');
+    });
+  }
 
   // 清理必须走 ctx.effect：cordis 的 Loader 不会把 apply 的返回值当作 disposer
   // （2026-10-19 用 cordis 4.0.4 实测），只有 effect 收集的函数会在 fiber 卸载时执行。
@@ -265,5 +339,6 @@ export function apply(ctx, config) {
     // ctx.off 可能抛 INACTIVE_EFFECT，会打断后面的恢复逻辑。
     takeover.dispose();
     provider.dispose();
+    usage.dispose();
   }, 'dsh-web-search-pool: search takeover');
 }

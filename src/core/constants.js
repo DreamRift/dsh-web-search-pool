@@ -7,6 +7,10 @@
 export const PROVIDER_TAVILY = 'tavily';
 export const PROVIDER_EXA = 'exa';
 
+/** 插件版本与对外 User-Agent（发版时随 package.json 同步；由测试守住一致）。 */
+export const PLUGIN_VERSION = '0.10.0';
+export const USER_AGENT = `dsh-web-search-pool/${PLUGIN_VERSION}`;
+
 /** 调度策略。 */
 export const STRATEGY_WEIGHTED_ROUND_ROBIN = 'weighted-round-robin';
 export const STRATEGY_LEAST_USED = 'least-used';

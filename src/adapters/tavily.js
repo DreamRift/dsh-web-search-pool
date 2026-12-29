@@ -13,11 +13,11 @@
 
 import { RateLimitError, ProviderHttpError } from '../core/errors.js';
 import { parseRetryAfter, rethrowIfAborted, discardBody } from '../core/http-utils.js';
+import { USER_AGENT } from '../core/constants.js';
 
 const TAVILY_ENDPOINT = 'https://api.tavily.com/search';
 const TAVILY_EXTRACT_ENDPOINT = 'https://api.tavily.com/extract';
 const TAVILY_USAGE_ENDPOINT = 'https://api.tavily.com/usage';
-const USER_AGENT = 'dsh-web-search-pool/0.2.0';
 
 export class TavilyAdapter {
   /**

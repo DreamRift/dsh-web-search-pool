@@ -11,11 +11,21 @@ import { TokenBucketLimiter } from '../core/rate-limiter.js';
 import { Scheduler } from '../core/scheduler.js';
 import { RateLimitError, ProviderHttpError, isAbortError } from '../core/errors.js';
 import { PROVIDER_TAVILY, PROVIDER_EXA, DEFAULTS } from '../core/constants.js';
+import {
+  isSameOriginUrl,
+  sanitizeFetchResult,
+  sanitizeSearchResult,
+  validateExternalFetchUrl,
+} from '../core/external-content.js';
 import { withTimeout } from '../core/http-utils.js';
 import { parseQueryIntent } from '../core/query-intent.js';
 import { resolveTavilyParams, resolveExaParams } from '../core/resolve-params.js';
 import { TavilyAdapter } from '../adapters/tavily.js';
 import { ExaAdapter } from '../adapters/exa.js';
+import { BraveAdapter } from '../adapters/brave.js';
+import { SerperAdapter } from '../adapters/serper.js';
+import { SearXNGAdapter } from '../adapters/searxng.js';
+import { FirecrawlAdapter } from '../adapters/firecrawl.js';
 
 /** 稳定 provider id：seam 通过 `searchProvider: search-pool` 选中它。 */
 export const SEARCH_POOL_PROVIDER_ID = 'search-pool';
@@ -35,6 +45,65 @@ const USAGE_REFRESH_TIMEOUT_MS = 15_000;
  * 从选项构建一次 key 池（KeyPool + 限流器 + 调度器 + 适配器）。
  * 状态（冷却/令牌）进程内持久，配置变化时由 provider 缓存重建。
  */
+const EXTRA_ADAPTER_CLASSES = {
+  brave: BraveAdapter,
+  serper: SerperAdapter,
+  searxng: SearXNGAdapter,
+  firecrawl: FirecrawlAdapter,
+};
+
+/**
+ * 按 adapterConfigs 构建适配器表。未提供 adapterConfigs 时退回旧双供应商形态，
+ * 保持单元测试与旧调用方兼容。
+ * @param {object} options 请求级选项快照。
+ * @param {Function|null} fetchImpl 测试注入的 fetch。
+ */
+function buildAdapters(options, fetchImpl) {
+  const configs = options.adapterConfigs ?? {
+    [PROVIDER_TAVILY]: { kind: PROVIDER_TAVILY },
+    [PROVIDER_EXA]: { kind: PROVIDER_EXA },
+  };
+  const adapters = {};
+  for (const [provider, cfg] of Object.entries(configs)) {
+    const kind = cfg?.kind ?? provider;
+    if (kind === PROVIDER_TAVILY) {
+      adapters[provider] = new TavilyAdapter({
+        retryAfterFallbackMs: options.retryAfterFallbackMs,
+        ...(fetchImpl != null ? { fetchImpl } : {}),
+      });
+      continue;
+    }
+    if (kind === PROVIDER_EXA) {
+      adapters[provider] = new ExaAdapter({
+        retryAfterFallbackMs: options.retryAfterFallbackMs,
+        ...(fetchImpl != null ? { fetchImpl } : {}),
+      });
+      continue;
+    }
+    const Adapter = EXTRA_ADAPTER_CLASSES[kind];
+    if (Adapter == null) continue;
+    adapters[provider] = new Adapter({
+      ...(cfg.baseURL != null ? { baseURL: cfg.baseURL } : {}),
+      ...(cfg.headers != null ? { headers: cfg.headers } : {}),
+      retryAfterFallbackMs: options.retryAfterFallbackMs,
+      ...(fetchImpl != null ? { fetchImpl } : {}),
+    });
+  }
+  return adapters;
+}
+
+/** 把 entries 中出现但未列入 providerPriority 的供应商追加到末尾，保证新供应商与自定义来源参与调度。 */
+function expandProviderPriority(priority, entries) {
+  const out = [];
+  for (const id of priority ?? DEFAULTS.providerPriority) {
+    if (typeof id === 'string' && id.length > 0 && !out.includes(id)) out.push(id);
+  }
+  for (const entry of entries ?? []) {
+    if (!out.includes(entry.provider)) out.push(entry.provider);
+  }
+  return out;
+}
+
 function buildPool(options) {
   const keyPool = new KeyPool(options.entries, {
     allowedFails: options.allowedFails,
@@ -46,22 +115,25 @@ function buildPool(options) {
   const scheduler = new Scheduler({
     keyPool,
     rateLimiter,
-    providerPriority: options.providerPriority,
+    providerPriority: expandProviderPriority(options.providerPriority, options.entries),
     strategy: options.strategy,
   });
-  const adapters = {
-    [PROVIDER_TAVILY]: new TavilyAdapter({
-      retryAfterFallbackMs: options.retryAfterFallbackMs,
-      // 测试注入点（与适配器层的 fetchImpl 设计对齐）；缺省用全局 fetch。
-      ...(options.fetchImpl != null ? { fetchImpl: options.fetchImpl } : {}),
-    }),
-    [PROVIDER_EXA]: new ExaAdapter({ retryAfterFallbackMs: options.retryAfterFallbackMs }),
-  };
+  const adapters = buildAdapters(options, options.fetchImpl ?? null);
   const anonymousExaLimiter = new TokenBucketLimiter({
     capacity: ANONYMOUS_EXA_MAX_PER_SECOND,
     refillPerSec: ANONYMOUS_EXA_MAX_PER_SECOND,
   });
   return { keyPool, scheduler, adapters, anonymousExaLimiter };
+}
+
+/** headers 对象的浅比较（值都是字符串）。 */
+function sameHeaders(a, b) {
+  if (a === b) return true;
+  if (a == null || b == null) return false;
+  const ak = Object.keys(a);
+  const bk = Object.keys(b);
+  if (ak.length !== bk.length) return false;
+  return ak.every((key) => a[key] === b[key]);
 }
 
 /** entries 数组元素逐字段比较（KeySpec 的全部静态字段；运行时状态不参与）。 */
@@ -72,6 +144,10 @@ function sameEntry(x, y) {
     && x.credentialRef === y.credentialRef
     && x.rpm === y.rpm
     && x.anonymous === y.anonymous
+    && x.adapter === y.adapter
+    && x.label === y.label
+    && x.baseURL === y.baseURL
+    && sameHeaders(x.headers, y.headers)
     && (x.remark ?? undefined) === (y.remark ?? undefined)
   );
 }
@@ -93,7 +169,19 @@ function samePoolOptions(a, b) {
   const ea = a.entries ?? [];
   const eb = b.entries ?? [];
   if (ea.length !== eb.length) return false;
-  return ea.every((entry, i) => sameEntry(entry, eb[i]));
+  if (!ea.every((entry, i) => sameEntry(entry, eb[i]))) return false;
+  const ca = a.adapterConfigs ?? {};
+  const cb = b.adapterConfigs ?? {};
+  const ka = Object.keys(ca);
+  if (ka.length !== Object.keys(cb).length) return false;
+  return ka.every((key) => {
+    const x = ca[key];
+    const y = cb[key];
+    return x != null && y != null
+      && x.kind === y.kind
+      && x.baseURL === y.baseURL
+      && sameHeaders(x.headers, y.headers);
+  });
 }
 
 /**
@@ -135,11 +223,11 @@ export class SearchPoolProvider {
   available() {
     if (this._disposed) return false;
     const options = this.resolveOptions();
-    if (options.enabled === false) {
+    if (options.enabled === false || options.searchEnabled === false) {
       const delegate = this._resolveDelegate?.();
       return delegate != null && delegate.available() === true;
     }
-    return options.available;
+    return options.searchAvailable ?? options.available;
   }
 
   /** `WebSearchProvider.ready`：与 available 同义的本地检查，供 DSH 0.3.0 的工具就绪门使用。 */
@@ -382,15 +470,11 @@ export class SearchPoolProvider {
     if (typeof url !== 'string' || url.trim().length === 0) {
       throw new WebError('Web fetch requires a URL', 'WEB_INVALID_URL');
     }
-    let parsed;
-    try {
-      parsed = new URL(url);
-    } catch (error) {
-      throw new WebError('Web fetch received an invalid URL', 'WEB_INVALID_URL', { cause: error });
+    const urlCheck = validateExternalFetchUrl(url);
+    if (!urlCheck.ok) {
+      throw new WebError(urlCheck.message, urlCheck.code);
     }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new WebError('Web fetch supports only http and https URLs', 'WEB_INVALID_URL');
-    }
+    const parsed = urlCheck.url;
 
     const pool = this._getPool(options);
     const maxAttempts = pool.keyPool.totalKeys;
@@ -441,19 +525,29 @@ export class SearchPoolProvider {
       let guard = null;
       try {
         guard = withTimeout(signal, timeoutMs);
-        const result = await pool.adapters[PROVIDER_TAVILY].extract({
+        const extracted = await pool.adapters[PROVIDER_TAVILY].extract({
           url,
           apiKey,
           signal: guard.signal,
           extractDepth: options.tavilyParams?.fetchDepth,
           format: options.tavilyParams?.fetchFormat,
         });
+        const result = sanitizeFetchResult(extracted);
+        if (!isSameOriginUrl(parsed, result.url)) {
+          let finalOrigin = 'an invalid URL';
+          try { finalOrigin = new URL(result.url).origin; } catch { /* keep neutral placeholder */ }
+          throw new WebError(
+            `cross-origin redirect to ${finalOrigin} is not followed automatically; retry against that URL directly`,
+            'WEB_REDIRECT_BLOCKED',
+          );
+        }
         pool.scheduler.recordSuccess(entry);
         options.recordRequest?.({ provider: entry.provider, keyId: entry.id, ok: true, code: 'OK' });
         return result;
       } catch (error) {
         const timedOut = guard != null && guard.timedOut() && signal?.aborted !== true;
         if (!timedOut && (signal?.aborted === true || isAbortError(error))) throw error;
+        if (error instanceof WebError) throw error;
         if (timedOut) {
           pool.scheduler.recordError(entry);
           options.recordRequest?.({
@@ -511,8 +605,9 @@ export class SearchPoolProvider {
     if (this._disposed) {
       throw new WebError('Web search is unavailable: the search provider has been disposed', 'WEB_PROVIDER_UNAVAILABLE');
     }
-    // 禁用态：委托官方 provider（保持 searchProvider: search-pool 的 profile 仍可用）。
-    if (this.resolveOptions().enabled === false) {
+    // 禁用态：总开关或搜索开关关闭时委托官方 provider（保持 searchProvider: search-pool 的 profile 仍可用）。
+    const options = this.resolveOptions();
+    if (options.enabled === false || options.searchEnabled === false) {
       const delegate = this._resolveDelegate?.();
       if (delegate == null) {
         throw new WebError('Web search is unavailable: no search provider is configured', 'WEB_PROVIDER_UNAVAILABLE');
@@ -520,7 +615,7 @@ export class SearchPoolProvider {
       return delegate.search(request, signal);
     }
     try {
-      return await this._search(request, signal);
+      return sanitizeSearchResult(await this._search(request, signal));
     } catch (error) {
       if (signal?.aborted === true || isAbortError(error)) {
         throw new WebError('Web search was aborted', 'WEB_ABORTED', { cause: error });
@@ -532,6 +627,9 @@ export class SearchPoolProvider {
 
   async _search(request, signal) {
     const options = this.resolveOptions();
+    if (options.searchAvailable === false) {
+      throw new WebError('Web search is disabled', 'WEB_PROVIDER_UNAVAILABLE');
+    }
     if (!options.available) {
       throw new WebError('Web search is not configured: add at least one search key', 'WEB_PROVIDER_CREDENTIAL_MISSING');
     }
@@ -552,10 +650,20 @@ export class SearchPoolProvider {
 
     // 解析 query 意图 + 供应商高级参数（auto 模式结合 query 语义落定）。
     const intent = parseQueryIntent(request.query);
-    const paramsByProvider = {
-      [PROVIDER_TAVILY]: resolveTavilyParams(options.tavilyParams, intent),
-      [PROVIDER_EXA]: resolveExaParams(options.exaParams, intent),
+    const paramsByProvider = {};
+    const adapterConfigs = options.adapterConfigs ?? {
+      [PROVIDER_TAVILY]: { kind: PROVIDER_TAVILY, params: options.tavilyParams },
+      [PROVIDER_EXA]: { kind: PROVIDER_EXA, params: options.exaParams },
     };
+    for (const [provider, cfg] of Object.entries(adapterConfigs)) {
+      if (cfg?.kind === PROVIDER_TAVILY) {
+        paramsByProvider[provider] = resolveTavilyParams(cfg.params ?? options.tavilyParams ?? {}, intent);
+      } else if (cfg?.kind === PROVIDER_EXA) {
+        paramsByProvider[provider] = resolveExaParams(cfg.params ?? options.exaParams ?? {}, intent);
+      } else {
+        paramsByProvider[provider] = cfg?.params ?? {};
+      }
+    }
 
     let lastError = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {

@@ -20,11 +20,11 @@
 
 import { RateLimitError, ProviderHttpError } from '../core/errors.js';
 import { parseRetryAfter, rethrowIfAborted, discardBody } from '../core/http-utils.js';
+import { PLUGIN_VERSION, USER_AGENT } from '../core/constants.js';
 
 const EXA_ENDPOINT = 'https://api.exa.ai/search';
 const EXA_MCP_ENDPOINT = 'https://mcp.exa.ai/mcp';
 const MCP_PROTOCOL_VERSION = '2025-03-26';
-const USER_AGENT = 'dsh-web-search-pool/0.2.0';
 
 export class ExaAdapter {
   /**
@@ -155,7 +155,7 @@ export class ExaAdapter {
       params: {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
-        clientInfo: { name: 'dsh-web-search-pool', version: '0.2.0' },
+        clientInfo: { name: 'dsh-web-search-pool', version: PLUGIN_VERSION },
       },
       signal,
     });

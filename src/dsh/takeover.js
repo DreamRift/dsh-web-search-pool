@@ -78,6 +78,39 @@ function describeError(error) {
   return String(error?.message ?? error);
 }
 
+/** 可原样透传给模型的官方错误码：只描述取消或模型可纠正的 URL，不含 provider 细节。 */
+const PASS_THROUGH_CODES = new Set([
+  'WEB_ABORTED',
+  'WEB_INVALID_URL',
+  'WEB_BLOCKED_URL',
+  'WEB_REDIRECT_BLOCKED',
+]);
+
+/** 沿 cause 链查找（池会把限流、超时包进外层 WebError.cause）。 */
+function hasCause(error, predicate) {
+  for (let current = error, depth = 0; current != null && depth < 8; current = current.cause, depth += 1) {
+    if (predicate(current)) return true;
+  }
+  return false;
+}
+
+/** 限流信号：RateLimitError.retryAfterMs 或上游 429（可能在 cause 链里）。 */
+function isRateLimited(error) {
+  return hasCause(error, (cause) => cause?.retryAfterMs != null || cause?.status === 429);
+}
+
+/** 超时信号：TimeoutError、官方 fetch 超时码，或池包装的「timed out / timeout」文案。 */
+function isTimeout(error) {
+  return hasCause(error, (cause) => cause?.name === 'TimeoutError'
+    || cause?.code === 'WEB_FETCH_TIMEOUT'
+    || /timed out|\btimeout\b/i.test(String(cause?.message ?? '')));
+}
+
+/** 凭据缺失（官方码可能在外层 WebError 或其 cause 上）。 */
+function isCredentialMissing(error) {
+  return hasCause(error, (cause) => cause?.code === 'WEB_PROVIDER_CREDENTIAL_MISSING');
+}
+
 /**
  * 可逆的官方搜索接管器。
  *
@@ -98,6 +131,8 @@ export class SearchTakeover {
   constructor(provider, options = {}) {
     this.provider = provider;
     this.enabled = options.enabled ?? true;
+    /** 搜索独立开关（`searchEnabled`）；总开关关闭时一并关闭。 */
+    this.searchEnabled = options.searchEnabled ?? true;
     this.fallbackToOfficial = options.fallbackToOfficial === true;
     /** fetch 接管独立开关（`fetchEnabled`）；总开关 `enabled` 关闭时 fetch 一并关闭。 */
     this.fetchEnabled = options.fetchEnabled ?? true;
@@ -206,6 +241,22 @@ export class SearchTakeover {
     }
     this.enabled = next;
     this.sync();
+  }
+
+  /**
+   * 切换搜索独立开关。服务级 wrapper 每次调用都读该字段；provider 级降级
+   * 路径需按状态恢复/替换官方 provider。
+   * @param {boolean} value
+   */
+  setSearchEnabled(value) {
+    if (this.disposed) return;
+    const next = value !== false;
+    if (this.searchEnabled === next) return;
+    this.searchEnabled = next;
+    if (this.mode === 'registry') {
+      const registry = searchRegistryOf(this.web);
+      if (registry != null && this.servicePatch == null) this._syncRegistry(registry);
+    }
   }
 
   /**
@@ -435,7 +486,8 @@ export class SearchTakeover {
   }
 
   /**
-   * 就绪门：启用且池可用时返回 true；池不可用时委托宿主的原判断
+   * 就绪门：启用且池可用时返回 true；池为空/未配置 key 时返回 false，不再委托
+   * 宿主误报就绪。仅关闭接管（总开关/抓取开关）或启用回退时委托宿主原判断
    * （保持宿主对官方 provider 的凭据/选择语义）。
    * @param {'search'|'fetch'} capability 能力。
    * @param {() => boolean|Promise<boolean>} original 宿主原方法。
@@ -443,13 +495,11 @@ export class SearchTakeover {
    */
   _readyPath(capability, original) {
     if (this.enabled !== true) return original();
-    if (capability === 'fetch') {
-      if (this.fetchEnabled !== true) return original();
-      if (this._fetchPoolAvailable()) return true;
-      return original();
-    }
-    if (this._poolAvailable()) return true;
-    return original();
+    const fetch = capability === 'fetch';
+    if (!fetch && this.searchEnabled !== true) return original();
+    if (fetch && this.fetchEnabled !== true) return original();
+    if (fetch ? this._fetchPoolAvailable() : this._poolAvailable()) return true;
+    return (fetch ? this.fetchFallbackToOfficial : this.fallbackToOfficial) ? original() : false;
   }
 
   // ── 搜索路径 ──────────────────────────────────────────────────────────────
@@ -462,7 +512,7 @@ export class SearchTakeover {
    * @param {{ disabled: () => Promise<object>, official: () => Promise<object> }} fallback
    */
   async _search(request, signal, fallback) {
-    if (this.enabled !== true) return fallback.disabled();
+    if (this.enabled !== true || this.searchEnabled !== true) return fallback.disabled();
     if (!this._poolAvailable()) {
       if (this.fallbackToOfficial) return fallback.official();
       throw this._unavailableError();
@@ -497,7 +547,7 @@ export class SearchTakeover {
    * @param {{ official: () => Promise<object> }} fallback
    */
   async _fetchPath(request, signal, fallback) {
-    if (!this._poolAvailable()) {
+    if (!this._fetchPoolAvailable()) {
       if (this.fetchFallbackToOfficial) return fallback.official();
       throw this._unavailableFetchError();
     }
@@ -578,16 +628,17 @@ export class SearchTakeover {
 
   /** 模型可见的中性抓取错误：不出现 Tavily / key 池 / 官方端点等实现细节。 */
   _neutralFetchError(error) {
-    if (error instanceof WebError && error.code === 'WEB_ABORTED') return error;
-    if (error instanceof WebError && error.code === 'WEB_INVALID_URL') return error;
-    const rateLimited = error?.retryAfterMs != null || error?.status === 429;
-    return new WebError(
-      rateLimited
-        ? 'Web fetch is temporarily rate limited; try again later.'
-        : 'Web fetch is temporarily unavailable.',
-      rateLimited ? 'WEB_PROVIDER_ERROR' : 'WEB_PROVIDER_UNAVAILABLE',
-      { cause: error },
-    );
+    if (error instanceof WebError && PASS_THROUGH_CODES.has(error.code)) return error;
+    if (isCredentialMissing(error)) {
+      return new WebError('Web fetch is not configured.', 'WEB_PROVIDER_CREDENTIAL_MISSING', { cause: error });
+    }
+    if (isRateLimited(error)) {
+      return new WebError('Web fetch is temporarily rate limited; try again later.', 'WEB_PROVIDER_ERROR', { cause: error });
+    }
+    if (isTimeout(error)) {
+      return new WebError('Web fetch timed out; try again later.', 'WEB_PROVIDER_ERROR', { cause: error });
+    }
+    return new WebError('Web fetch is temporarily unavailable.', 'WEB_PROVIDER_UNAVAILABLE', { cause: error });
   }
 
   _unavailableFetchError() {
@@ -674,15 +725,17 @@ export class SearchTakeover {
 
   /** 模型可见的中性错误：不出现 Tavily / Exa / key 池 / 官方端点等实现细节。 */
   _neutralError(error) {
-    if (error instanceof WebError && error.code === 'WEB_ABORTED') return error;
-    const rateLimited = error?.retryAfterMs != null || error?.status === 429;
-    return new WebError(
-      rateLimited
-        ? 'Web search is temporarily rate limited; try again later.'
-        : 'Web search is temporarily unavailable.',
-      rateLimited ? 'WEB_PROVIDER_ERROR' : 'WEB_PROVIDER_UNAVAILABLE',
-      { cause: error },
-    );
+    if (error instanceof WebError && PASS_THROUGH_CODES.has(error.code)) return error;
+    if (isCredentialMissing(error)) {
+      return new WebError('Web search is not configured.', 'WEB_PROVIDER_CREDENTIAL_MISSING', { cause: error });
+    }
+    if (isRateLimited(error)) {
+      return new WebError('Web search is temporarily rate limited; try again later.', 'WEB_PROVIDER_ERROR', { cause: error });
+    }
+    if (isTimeout(error)) {
+      return new WebError('Web search timed out; try again later.', 'WEB_PROVIDER_ERROR', { cause: error });
+    }
+    return new WebError('Web search is temporarily unavailable.', 'WEB_PROVIDER_UNAVAILABLE', { cause: error });
   }
 
   _unavailableError() {
@@ -725,7 +778,7 @@ export class SearchTakeover {
   /** provider 级降级：按官方 id 替换 `search` / `available`。 */
   _syncRegistry(registry) {
     let changed = false;
-    if (this.enabled) {
+    if (this.enabled && this.searchEnabled) {
       for (const id of OFFICIAL_SEARCH_PROVIDER_IDS) {
         const provider = registry.get(id);
         if (provider == null) continue;
@@ -902,7 +955,7 @@ export class SearchTakeover {
 
   /** 禁用态委托：从当前注册表取官方 provider 的实时方法（不缓存旧实例）。 */
   _delegate() {
-    if (this.enabled) return null;
+    if (this.enabled && this.searchEnabled) return null;
     const registry = searchRegistryOf(this.web);
     if (registry == null) return null;
     // 优先用户/官方设置页当前选中的官方 id，其次上一次 patch 的 id，最后按固定顺序。
@@ -964,7 +1017,7 @@ export class SearchTakeover {
     queueMicrotask(() => {
       this._fallbackPending = false;
       try {
-        this.onFallbackSync(this.enabled);
+        this.onFallbackSync(this.enabled && this.searchEnabled);
       } catch (error) {
         this._warn('fallback config sync failed: ' + describeError(error));
       }
