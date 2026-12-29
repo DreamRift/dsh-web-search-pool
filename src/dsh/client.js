@@ -1,12 +1,20 @@
 /**
  * dsh-web-search-pool 的浏览器端 client half（DSH 0.1.7+ / 0.2.0+ / 0.4.0+）。
  *
- * 0.10.0 设置页迁移：
- * - 同时注册 `settings.section`（id: web-search-pool，order: 100，排在官方
- *   general 0 / models 10 / agent-presets 20 / remote-connection 25 之后）与
- *   `settings.section.icon`（currentColor 内联 SVG）；保留 `plugins.row.config`
- *   keyed slot 兼容入口（key = `dsh-web-search-pool#web-search-pool`）。
- * - 页面拆为五个分区：概览 / 供应商与 Key / 高级功能 / 用量 / 备份与恢复。
+ * 0.10.1 设置页外迁与改版：
+ * - 主入口改为包级配置槽位 `plugins.bundle.config`（key = `dsh-web-search-pool`）：
+ *   直接渲染在插件管理页「搜索 Key 池 → 设置」标签页正文顶部（「包含的组件」之前），
+ *   不再折叠进 `plugins.row.config` 行内卡片。宿主未声明该槽位（旧线 0.1.7–0.3.0）时
+ *   回退注册 `plugins.row.config`（key = `dsh-web-search-pool#web-search-pool`）。
+ * - 左下角「设置」弹窗的 `settings.section`（id: web-search-pool，order: 100）与
+ *   `settings.section.icon` 继续保留，与包页设置共用同一组件和配置数据面。
+ * - 视觉对齐 DSH 0.4.0 官方设置页：分段选择器、分组卡片
+ *   （`--dsw-alias-settings-card-fill` / `--dsw-alias-settings-card-stroke`）、
+ *   行内开关 + 说明、灰底面板（`--dsw-alias-bg-module-platform`）、官方 Switch / Tag /
+ *   Button 几何与颜色 token。
+ * - 操作逻辑：总开关 / 搜索 / 抓取开关即点即存；供应商与 Key、高级参数共用供应商选择器，
+ *   Key 默认折叠摘要、点开编辑；供应商优先级支持上下移动排序；底部统一保存/放弃栏，
+ *   外部配置变更在无本地未保存改动时自动同步。
  * - 配置仍走 `ctx.configForms`（get / whileServed / mutate），凭据仍走
  *   scoped inject 的 Typert Remote `ctx.remote.credentials`（describe/set）。
  *   密钥输入永远 write-only（`type: "password"`），不显示明文、不提供复制按钮。
@@ -19,7 +27,7 @@
  * 跨版本稳定性：
  * - 静态 `exports.inject` 只保留跨版本稳定的 slots / remote / configForms；
  *   locale 服务用 `ctx.get("locale")` 可选获取，缺省用内置字典；`settings.section`
- *   无条件注册（旧宿主没有该 slot 时静默失败，row.config 入口仍可用）。
+ *   无论宿主是否有对应槽位都尝试注册（旧宿主缺失时静默跳过）。
  * - `remote:credentials`（0.4）与 `remote.credentials`（旧线）在 apply 内按宿主
  *   实际提供的键 scoped inject，属性访问仍是 `rctx.remote.credentials`。
  * - 无 JSX、无构建步骤：只使用 `React.createElement`。
@@ -38,8 +46,10 @@ window.__ModuleLoader__.load({
 
     /** settings namespace = 插件的 loader 行 id（0.1.7 设置表单的 key）。 */
     var SETTINGS_NS = "web-search-pool";
-    /** `plugins.row.config` keyed slot 的 key：`<bundle 包名>#<行 id>`。 */
-    var ROW_CONFIG_KEY = "dsh-web-search-pool#" + SETTINGS_NS;
+    /** `plugins.bundle.config` keyed slot 的 key = 包名（渲染在包页「设置」标签页顶部）。 */
+    var BUNDLE_CONFIG_KEY = "dsh-web-search-pool";
+    /** `plugins.row.config` keyed slot 的 key：`<bundle 包名>#<行 id>`（旧宿主回退）。 */
+    var ROW_CONFIG_KEY = BUNDLE_CONFIG_KEY + "#" + SETTINGS_NS;
     /** `settings.section` 的 id（与 namespace 一致）。 */
     var SECTION_ID = "web-search-pool";
     /** 官方分区最大 order = 25（remote-connection），设置页排在官方之后。 */
@@ -83,6 +93,9 @@ window.__ModuleLoader__.load({
       { id: "usage", key: "tabUsage" },
       { id: "backup", key: "tabBackup" }
     ];
+
+    /** 供应商选择器条目（含自定义来源聚合项）。 */
+    var PROVIDER_PICKER_ITEMS = PROVIDER_ORDER.concat(["custom"]);
 
     /**
      * 各供应商高级参数。kind：
@@ -446,7 +459,28 @@ window.__ModuleLoader__.load({
         errSearxngBaseRequired: "SearXNG 已配置 Key，但还没有填写实例地址",
         errHeaders: "自定义来源 {name} 的请求头格式无效：{line}",
         errDate: "{provider} 的起始发布日期无效：{value}（应为 YYYY-MM-DD）",
-        errProviderType: "自定义来源类型无效：{value}"
+        errProviderType: "自定义来源类型无效：{value}",
+        switchSaved: "开关已保存并立即生效",
+        readOnlyHint: "当前配置为只读（Host 未开放写入）",
+        priorityReset: "恢复默认",
+        priorityPrimaryTag: "优先",
+        priorityMoveUp: "上移",
+        priorityMoveDown: "下移",
+        priorityUp: "上移 {name}",
+        priorityDown: "下移 {name}",
+        priorityHintNew: "从上往下依次尝试：前两家为优先候选，失败后向下一家切换；未列出的自定义来源自动排在末尾。",
+        overviewSummaryLine: "{providers} 个已配置供应商 · {keys} 个已启用 Key · 本地请求 {local} 次",
+        instantHint: "总开关、搜索与抓取开关点击后立即保存生效，不受下方未保存改动影响。",
+        subSwitchMasterOffHint: "总开关当前关闭中；重新开启总开关后此设置生效",
+        statusConfiguredShort: "密钥已就绪",
+        cancel: "取消",
+        noKeysHint: "尚未添加 Key。点击右上角「添加 Key」创建凭据引用。",
+        addKeyShort: "添加 Key",
+        customNewUntitled: "未命名来源",
+        customEnabled: "启用该自定义来源",
+        providersKeyHint: "提示：新增或修改 Key 后请点击底部「保存并生效」；密钥仅在你输入新值时更新。",
+        usageLoadHint: "额度快照保存在内存中；手动刷新会实时查询上游额度接口。",
+        usageByProvider: "各供应商用量"
       },
       en: {
         nav: "Search Key Pool",
@@ -753,7 +787,28 @@ window.__ModuleLoader__.load({
         errSearxngBaseRequired: "SearXNG has keys configured but no instance URL yet",
         errHeaders: "Invalid headers for custom source {name}: {line}",
         errDate: "Invalid published-since date for {provider}: {value} (expected YYYY-MM-DD)",
-        errProviderType: "Invalid custom source type: {value}"
+        errProviderType: "Invalid custom source type: {value}",
+        switchSaved: "Switch saved and applied immediately",
+        readOnlyHint: "Configuration is read-only (Host writes disabled)",
+        priorityReset: "Reset to default",
+        priorityPrimaryTag: "Preferred",
+        priorityMoveUp: "Move up",
+        priorityMoveDown: "Move down",
+        priorityUp: "Move {name} up",
+        priorityDown: "Move {name} down",
+        priorityHintNew: "Tried top to bottom: the first two are preferred candidates; failures fall through to the next. Custom sources are appended automatically.",
+        overviewSummaryLine: "{providers} configured providers · {keys} enabled keys · {local} local requests",
+        instantHint: "Master, search and fetch switches apply immediately on click and do not depend on unsaved changes below.",
+        subSwitchMasterOffHint: "Master switch is currently off; turn it back on for this setting to take effect.",
+        statusConfiguredShort: "Secret ready",
+        cancel: "Cancel",
+        noKeysHint: "No keys yet. Click \"Add Key\" at the top right to create a credential reference.",
+        addKeyShort: "Add Key",
+        customNewUntitled: "Unnamed source",
+        customEnabled: "Enable this custom source",
+        providersKeyHint: "Click \"Save & apply\" at the bottom after adding or editing keys. Secrets only update when you type a new value.",
+        usageLoadHint: "Quota snapshots are kept in memory; manual refresh queries upstream quota APIs live.",
+        usageByProvider: "Usage by provider",
       }
     };
 
@@ -1341,119 +1396,191 @@ window.__ModuleLoader__.load({
     }
 
     /* ------------------------------------------------------------------ *
-     * 样式：sp- 前缀 + 宿主主题 token（无颜色字面量）
+     * 纯 UI 辅助：优先级排序等（供 internals 单测）
+     * ------------------------------------------------------------------ */
+
+    /** 有效优先级顺序：已列入 providerPriority 的已知供应商在前，其余按 PROVIDER_ORDER 追加。 */
+    function orderedPriorityList(priority) {
+      var out = [];
+      if (Array.isArray(priority)) {
+        priority.forEach(function (id) {
+          if (PROVIDER_ORDER.indexOf(id) !== -1 && out.indexOf(id) === -1) out.push(id);
+        });
+      }
+      PROVIDER_ORDER.forEach(function (id) {
+        if (out.indexOf(id) === -1) out.push(id);
+      });
+      return out;
+    }
+
+    /** 把列表中 index 处的项移动 delta 位；越界时原样返回副本。 */
+    function moveInList(list, index, delta) {
+      var next = Array.isArray(list) ? list.slice() : [];
+      var target = index + delta;
+      if (index < 0 || index >= next.length || target < 0 || target >= next.length) return next;
+      var item = next[index];
+      next[index] = next[target];
+      next[target] = item;
+      return next;
+    }
+
+    /* ------------------------------------------------------------------ *
+     * 样式：sp- 前缀 + 宿主主题 token（对齐 DSH 0.4.0 SettingsForm / GeneralSection）
      * ------------------------------------------------------------------ */
 
     var CSS = [
-      ".sp-root{display:flex;flex-direction:column;gap:14px;font-size:13px;line-height:1.55;color:var(--dsw-alias-label-primary);min-width:0}",
+      ".sp-root{display:flex;flex-direction:column;gap:20px;width:100%;min-width:0;padding:0;color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.5;container:sp-root / inline-size}",
+      ".sp-rootPadding{padding:8px 0}",
       ".sp-head{display:flex;flex-direction:column;gap:4px;min-width:0}",
-      ".sp-title{margin:0;font-size:15px;font-weight:600;line-height:1.4;color:var(--dsw-alias-label-primary)}",
-      ".sp-sub{margin:0;font-size:12.5px;color:var(--dsw-alias-label-secondary)}",
-      ".sp-tabs{display:flex;gap:4px;overflow-x:auto;border-bottom:1px solid var(--dsw-alias-border-l2)}",
-      ".sp-tab{appearance:none;font:inherit;font-size:12.5px;line-height:1.4;padding:8px 12px;border:0;border-bottom:2px solid var(--dsw-alias-border-l2);background:none;color:var(--dsw-alias-label-secondary);cursor:pointer;white-space:nowrap;margin-bottom:-1px}",
-      ".sp-tab:hover{color:var(--dsw-alias-label-primary)}",
-      ".sp-tab:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px}",
-      ".sp-tabActive{color:var(--dsw-alias-label-primary);font-weight:600;border-bottom-color:var(--dsw-alias-brand-primary)}",
-      ".sp-section{display:flex;flex-direction:column;gap:12px;min-width:0}",
-      ".sp-sectionHead{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}",
-      ".sp-sectionTitle{margin:0;font-size:13.5px;font-weight:600;line-height:1.45;color:var(--dsw-alias-label-primary)}",
-      ".sp-sectionDesc{margin:2px 0 0;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary)}",
-      ".sp-card{border:1px solid var(--dsw-alias-border-l1);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;min-width:0}",
-      ".sp-cardMuted{border:1px solid var(--dsw-alias-border-l2);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;min-width:0}",
-      ".sp-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}",
-      ".sp-rowBetween{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;min-width:0}",
-      ".sp-grow{flex:1;min-width:0}",
-      ".sp-hint{margin:0;font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}",
-      ".sp-label{display:block;font-size:12px;line-height:1.45;color:var(--dsw-alias-label-secondary)}",
-      ".sp-labelStrong{color:var(--dsw-alias-label-primary);font-weight:500}",
-      ".sp-field{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}",
-      ".sp-grid{display:grid;gap:10px 12px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));min-width:0}",
-      ".sp-gridNarrow{display:grid;gap:8px 10px;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));min-width:0}",
-      ".sp-input,.sp-select,.sp-textarea{box-sizing:border-box;width:100%;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;padding:6px 8px;min-width:0}",
-      ".sp-input,.sp-select{height:32px}",
-      ".sp-textarea{min-height:110px;resize:vertical;font-family:ui-monospace,Consolas,monospace;font-size:12px;line-height:1.5}",
-      ".sp-textareaSmall{min-height:64px}",
-      ".sp-input:focus-visible,.sp-select:focus-visible,.sp-textarea:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}",
-      ".sp-input:disabled,.sp-select:disabled,.sp-textarea:disabled{opacity:.55;cursor:not-allowed}",
-      ".sp-switch{appearance:none;box-sizing:border-box;flex:none;width:36px;height:20px;padding:2px;border:0;border-radius:999px;background:var(--dsw-alias-border-l2);cursor:pointer;display:inline-flex;align-items:center;transition:background .14s}",
-      ".sp-switch:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}",
-      ".sp-switch:disabled{opacity:.55;cursor:not-allowed}",
-      ".sp-switchOn{background:var(--dsw-alias-brand-primary)}",
-      ".sp-switchThumb{display:block;width:16px;height:16px;border-radius:50%;background:var(--dsw-alias-bg-base);transition:transform .14s}",
-      ".sp-switchOn .sp-switchThumb{transform:translateX(16px)}",
-      ".sp-switchRow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:6px 0;min-width:0}",
-      ".sp-switchText{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}",
-      ".sp-switchLabel{font-size:12.5px;font-weight:500;line-height:1.45;color:var(--dsw-alias-label-primary)}",
-      ".sp-btn{appearance:none;font:inherit;font-size:12px;line-height:1.4;padding:5px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:none;color:var(--dsw-alias-label-primary);cursor:pointer;white-space:nowrap}",
-      ".sp-btn:hover:not(:disabled){border-color:var(--dsw-alias-brand-primary)}",
-      ".sp-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}",
-      ".sp-btn:disabled{opacity:.55;cursor:default}",
-      ".sp-btnPrimary{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}",
-      ".sp-btnDanger{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary)}",
-      ".sp-badge{display:inline-block;padding:0 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;font-size:11px;line-height:18px;white-space:nowrap;color:var(--dsw-alias-label-secondary)}",
-      ".sp-badge-ok{color:var(--dsw-alias-state-success-primary);border-color:currentColor}",
-      ".sp-badge-warn{color:var(--dsw-alias-state-warn-primary);border-color:currentColor}",
-      ".sp-badge-error{color:var(--dsw-alias-state-error-primary);border-color:currentColor}",
-      ".sp-badge-muted{color:var(--dsw-alias-label-tertiary)}",
-      ".sp-notice{padding:8px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}",
-      ".sp-noticeOk{border-color:var(--dsw-alias-state-success-primary);color:var(--dsw-alias-state-success-primary)}",
-      ".sp-noticeError{border-color:var(--dsw-alias-state-error-primary);color:var(--dsw-alias-state-error-primary)}",
+      ".sp-title{margin:0 0 4px;font-size:18px;font-weight:500;line-height:28px;color:var(--dsw-alias-label-primary)}",
+      ".sp-sub{margin:0;font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary)}",
+      ".sp-section{display:flex;flex-direction:column;gap:20px;min-width:0}",
       ".sp-feedback{display:flex;flex-direction:column;gap:6px;min-width:0}",
-      ".sp-provider{border:1px solid var(--dsw-alias-border-l2);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;min-width:0}",
-      ".sp-providerHead{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;min-width:0}",
-      ".sp-providerTitle{margin:0;font-size:13px;font-weight:600;line-height:1.45;color:var(--dsw-alias-label-primary)}",
-      ".sp-providerDesc{margin:2px 0 0;font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-secondary)}",
-      ".sp-keyRow{border:1px solid var(--dsw-alias-border-l1);border-radius:9px;padding:9px 10px;display:flex;flex-direction:column;gap:8px;min-width:0}",
-      ".sp-keyRowDisabled{opacity:.72}",
-      ".sp-keyHead{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}",
-      ".sp-keyTitle{display:flex;align-items:center;gap:6px;min-width:0;flex:1}",
-      ".sp-keyIndex{font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}",
-      ".sp-keyName{font-size:12.5px;font-weight:500;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}",
-      ".sp-keyActions{display:flex;align-items:center;gap:6px;flex:none}",
-      ".sp-empty{border:1px dashed var(--dsw-alias-border-l2);border-radius:8px;padding:14px 12px;text-align:center;font-size:12px;color:var(--dsw-alias-label-tertiary)}",
-      ".sp-statGrid{display:grid;gap:8px 12px;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));min-width:0}",
-      ".sp-stat{display:flex;flex-direction:column;gap:1px;min-width:0}",
-      ".sp-statLabel{font-size:11px;line-height:1.4;color:var(--dsw-alias-label-tertiary)}",
-      ".sp-statValue{font-size:13px;line-height:1.45;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}",
-      ".sp-statValueStrong{font-weight:600}",
-      ".sp-quotaRow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--dsw-alias-border-l1);min-width:0}",
+      /* SegmentedTabs 官方形态：灰底轨道 + 白底滑块 */
+      ".sp-segTabs{position:relative;display:grid;padding:4px;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-bg-module-platform);gap:0;min-width:0;max-width:100%}",
+      ".sp-segIndicator{position:absolute;top:4px;bottom:4px;left:4px;box-sizing:border-box;border:0.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-3);transition:transform 180ms ease;pointer-events:none}",
+      ".sp-segTab{position:relative;z-index:1;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;height:34px;padding:0 12px;border:0;border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:14px;line-height:20px;white-space:nowrap;cursor:pointer;transition:color 180ms ease}",
+      ".sp-segTab:hover{color:var(--dsw-alias-label-primary)}",
+      ".sp-segTab[aria-selected='true']{color:var(--dsw-alias-label-primary);font-weight:500}",
+      ".sp-segTab:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px}",
+      "@media (prefers-reduced-motion:reduce){.sp-segIndicator{transition:none}}",
+      /* 分组卡片：GeneralSection 官方卡片 + 分隔线 */
+      ".sp-group{display:flex;flex-direction:column;gap:10px;min-width:0}",
+      ".sp-groupHead{display:flex;align-items:center;justify-content:space-between;gap:12px;min-width:0}",
+      ".sp-groupTitle{margin:0;font-size:13px;font-weight:500;line-height:22px;color:var(--dsw-alias-label-primary)}",
+      ".sp-groupDesc{margin:2px 0 0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}",
+      ".sp-card{min-width:0;padding:0 16px;border:0.5px solid var(--dsw-alias-settings-card-stroke);border-radius:var(--dsw-radius-xl);background:var(--dsw-alias-settings-card-fill)}",
+      ".sp-panel{display:flex;flex-direction:column;padding:0 16px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);min-width:0}",
+      ".sp-panel + .sp-panel{margin-top:12px}",
+      /* 设置行：开关/选择器行（DesktopChannelRow 风格） */
+      ".sp-rowLine{display:flex;align-items:center;gap:16px;padding:14px 0;min-width:0;border-bottom:0.5px solid var(--dsw-alias-border-l2)}",
+      ".sp-rowLine:last-child{border-bottom:0}",
+      ".sp-rowText{display:flex;flex-direction:column;gap:4px;flex:1;min-width:0}",
+      ".sp-rowTitle{font-size:14px;font-weight:400;line-height:22px;color:var(--dsw-alias-label-primary)}",
+      ".sp-rowHint{font-size:12px;font-weight:400;line-height:18px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}",
+      ".sp-rowControl{flex:none;display:flex;align-items:center;gap:8px}",
+      /* 字段行：SettingsValueField 风格（标签 + 输入 + 提示，行间 0.5px 分隔） */
+      ".sp-field{display:flex;flex-direction:column;gap:6px;padding:12px 0;min-width:0;border-bottom:0.5px solid var(--dsw-alias-border-l2)}",
+      ".sp-field:last-child{border-bottom:0}",
+      ".sp-fieldHead{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}",
+      ".sp-label{flex:1;min-width:0;font-size:13px;font-weight:500;line-height:1.5;color:var(--dsw-alias-label-primary)}",
+      ".sp-hint{margin:0;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}",
+      ".sp-grid{display:grid;gap:0 16px;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));min-width:0}",
+      /* 输入控件：官方 34px、0.5px border-l4、bg-layer-3 */
+      ".sp-input,.sp-select,.sp-textarea{box-sizing:border-box;width:100%;border:0.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:1.5;padding:0 12px;min-width:0}",
+      ".sp-input,.sp-select{height:34px}",
+      ".sp-selectRow{width:210px;max-width:100%}",
+      ".sp-textarea{min-height:96px;padding:8px 12px;resize:vertical}",
+      ".sp-textareaSmall{min-height:72px}",
+      ".sp-input:focus-visible,.sp-select:focus-visible,.sp-textarea:focus-visible{outline:none;border-color:var(--dsw-alias-state-business-primary)}",
+      ".sp-input[aria-invalid='true']{border-color:var(--dsw-alias-state-error-primary)}",
+      ".sp-input:disabled,.sp-select:disabled,.sp-textarea:disabled{color:var(--dsw-alias-label-tertiary);opacity:.7;cursor:default}",
+      /* Switch：与官方 Switch.module.css 完全一致 */
+      ".sp-switch{box-sizing:border-box;position:relative;flex:0 0 auto;width:36px;height:20px;padding:2px;border:0;border-radius:999px;background:var(--dsw-alias-border-l3);cursor:pointer}",
+      ".sp-switch[aria-checked='true']{background:var(--dsw-alias-brand-primary)}",
+      ".sp-switch:disabled{cursor:default;opacity:.5}",
+      ".sp-switch:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}",
+      ".sp-switchThumb{display:block;width:16px;height:16px;border-radius:50%;background:var(--dsw-alias-switch-thumb);transition:transform 120ms ease}",
+      ".sp-switch[aria-checked='true'] .sp-switchThumb{transform:translateX(16px);background:var(--dsw-alias-label-primary-foreground)}",
+      /* Button：官方 outline / primary 几何 */
+      ".sp-btn{appearance:none;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:4px;height:32px;padding:0 12px;border:0;border-radius:var(--dsw-radius-md);font:inherit;font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary);background:transparent;box-shadow:inset 0 0 0 0.5px var(--dsw-alias-border-l3);cursor:pointer;white-space:nowrap}",
+      ".sp-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}",
+      ".sp-btn:active:not(:disabled){background:var(--dsw-alias-interactive-bg-active)}",
+      ".sp-btn:disabled{opacity:.4;cursor:not-allowed}",
+      ".sp-btn:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}",
+      ".sp-btnPrimary{border:0;background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground);box-shadow:none}",
+      ".sp-btnPrimary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover)}",
+      ".sp-btnDanger{color:var(--dsw-alias-state-error-primary)}",
+      ".sp-btnSm{height:28px;padding:0 10px;font-size:12px;line-height:18px;border-radius:var(--dsw-radius-sm)}",
+      ".sp-btnGhost{box-shadow:none;color:var(--dsw-alias-label-secondary)}",
+      ".sp-btnIcon{width:28px;height:28px;padding:0}",
+      /* Tag：官方胶囊 11px/17px */
+      ".sp-badge{display:inline-flex;align-items:center;flex:none;border-radius:999px;padding:1px 8px;font-size:11px;font-weight:500;line-height:17px;white-space:nowrap;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary)}",
+      ".sp-badge-outline{border:0.5px solid var(--dsw-alias-border-l4);background:transparent;color:var(--dsw-alias-label-tertiary)}",
+      ".sp-badge-ok{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 10%,transparent);color:var(--dsw-alias-state-success-primary)}",
+      ".sp-badge-warn{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 12%,transparent);color:var(--dsw-alias-state-warn-primary)}",
+      ".sp-badge-error{background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 10%,transparent);color:var(--dsw-alias-state-error-primary)}",
+      ".sp-badge-info{background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 10%,transparent);color:var(--dsw-alias-state-business-primary)}",
+      /* 顶部状态摘要行（轻量、不重复页面 Hero） */
+      ".sp-statusBar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 12px;padding:0 2px;min-width:0}",
+      ".sp-statusLeft{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}",
+      ".sp-statusSummary{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}",
+      /* 供应商选择器（chip 横向排列，显示各供应商 Key 数） */
+      ".sp-providerBar{display:flex;flex-wrap:wrap;gap:6px;min-width:0}",
+      ".sp-providerChip{appearance:none;display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 12px;border:0.5px solid var(--dsw-alias-border-l4);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;cursor:pointer;white-space:nowrap}",
+      ".sp-providerChip:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}",
+      ".sp-providerChip[aria-pressed='true']{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-primary);font-weight:500}",
+      ".sp-providerChip:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}",
+      ".sp-chipCount{font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}",
+      /* Key 折叠行：默认一行摘要，展开编辑 */
+      ".sp-keyList{display:flex;flex-direction:column;min-width:0}",
+      ".sp-keyItem{border-bottom:0.5px solid var(--dsw-alias-border-l2);min-width:0}",
+      ".sp-keyItem:last-child{border-bottom:0}",
+      ".sp-keySummary{display:flex;align-items:center;gap:10px;width:100%;padding:11px 0;border:0;background:none;font:inherit;color:inherit;text-align:left;cursor:pointer;min-width:0}",
+      ".sp-keySummary:hover .sp-keyName{color:var(--dsw-alias-label-primary)}",
+      ".sp-keySummary:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px;border-radius:var(--dsw-radius-sm)}",
+      ".sp-keyRank{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}",
+      ".sp-keyMain{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}",
+      ".sp-keyName{font-size:13px;font-weight:500;line-height:20px;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
+      ".sp-keySub{font-size:12px;line-height:17px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace}",
+      ".sp-keyMeta{display:flex;align-items:center;gap:8px;flex:none}",
+      ".sp-keyBody{display:flex;flex-direction:column;padding:0 0 12px 30px;min-width:0}",
+      ".sp-keyDisabled .sp-keyName{color:var(--dsw-alias-label-tertiary)}",
+      /* 优先级排序列表 */
+      ".sp-priorityList{display:flex;flex-direction:column;padding:4px 0}",
+      ".sp-priorityRow{display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:0.5px solid var(--dsw-alias-border-l2);min-width:0}",
+      ".sp-priorityRow:last-child{border-bottom:0}",
+      ".sp-priorityIndex{width:20px;font-size:12px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;flex:none}",
+      ".sp-priorityName{flex:1;min-width:0;font-size:13px;color:var(--dsw-alias-label-primary)}",
+      ".sp-priorityActions{display:flex;align-items:center;gap:4px;flex:none}",
+      /* 高级调度折叠块、三态控件 */
+      ".sp-details{border-top:0.5px solid var(--dsw-alias-border-l2)}",
+      ".sp-details:first-child{border-top:0}",
+      ".sp-detailsSummary{cursor:pointer;padding:12px 0;font-size:13px;font-weight:500;line-height:20px;color:var(--dsw-alias-label-primary);list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px}",
+      ".sp-detailsSummary::-webkit-details-marker{display:none}",
+      ".sp-detailsSummary:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px}",
+      ".sp-detailsBody{padding:0 0 8px}",
+      ".sp-tri{display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}",
+      ".sp-triMode{width:auto;min-width:108px;flex:none}",
+      ".sp-triInput{flex:1;min-width:140px}",
+      /* 反馈与保存栏（SettingsForm footer 风格） */
+      ".sp-notice{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-module-platform);font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere;min-width:0}",
+      ".sp-noticeOk{background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 8%,transparent);color:var(--dsw-alias-state-success-primary)}",
+      ".sp-noticeError{background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 8%,transparent);color:var(--dsw-alias-state-error-primary)}",
+      ".sp-footer{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:2px;min-width:0;flex-wrap:wrap}",
+      ".sp-footerMsg{flex:1;min-width:160px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}",
+      ".sp-footerMsgDirty{color:var(--dsw-alias-label-secondary)}",
+      /* 用量与备份 */
+      ".sp-statGrid{display:grid;gap:8px 16px;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));padding:10px 0 2px;min-width:0}",
+      ".sp-stat{display:flex;flex-direction:column;gap:2px;min-width:0}",
+      ".sp-statLabel{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary)}",
+      ".sp-statValue{font-size:14px;line-height:22px;color:var(--dsw-alias-label-primary);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}",
+      ".sp-quotaList{display:flex;flex-direction:column}",
+      ".sp-quotaRow{display:flex;flex-direction:column;gap:6px;padding:10px 0;border-bottom:0.5px solid var(--dsw-alias-border-l2);min-width:0}",
       ".sp-quotaRow:last-child{border-bottom:0}",
-      ".sp-quotaName{font-size:12.5px;font-weight:500;color:var(--dsw-alias-label-primary);min-width:84px}",
+      ".sp-quotaTop{display:flex;align-items:center;gap:8px;min-width:0}",
+      ".sp-quotaName{flex:1;min-width:0;font-size:13px;font-weight:500;color:var(--dsw-alias-label-primary)}",
       ".sp-quotaText{font-size:12px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}",
-      ".sp-progress{height:8px;border-radius:999px;background:var(--dsw-alias-bg-module-platform);overflow:hidden;flex:1;min-width:100px}",
+      ".sp-progress{height:4px;border-radius:999px;background:var(--dsw-alias-bg-module-platform);overflow:hidden;min-width:0}",
       ".sp-progressBar{height:100%;border-radius:999px;background:var(--dsw-alias-brand-primary);transition:width .2s}",
       ".sp-progressBarWarn{background:var(--dsw-alias-state-warn-primary)}",
       ".sp-progressBarError{background:var(--dsw-alias-state-error-primary)}",
-      ".sp-progressText{font-size:11.5px;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums;min-width:42px;text-align:right}",
-      ".sp-details{border:1px solid var(--dsw-alias-border-l2);border-radius:9px;min-width:0}",
-      ".sp-detailsSummary{cursor:pointer;padding:9px 10px;font-size:12.5px;font-weight:500;line-height:1.45;color:var(--dsw-alias-label-primary)}",
-      ".sp-detailsSummary:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px}",
-      ".sp-detailsBody{display:flex;flex-direction:column;gap:8px;padding:0 10px 10px;min-width:0}",
-      ".sp-subTabs{display:flex;gap:6px;flex-wrap:wrap;min-width:0}",
-      ".sp-subTab{appearance:none;font:inherit;font-size:12px;line-height:1.4;padding:4px 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;background:none;color:var(--dsw-alias-label-secondary);cursor:pointer;white-space:nowrap}",
-      ".sp-subTab:hover{color:var(--dsw-alias-label-primary)}",
-      ".sp-subTab:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}",
-      ".sp-subTabActive{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}",
-      ".sp-footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:2px;min-width:0}",
-      ".sp-error{margin:0;font-size:12px;line-height:1.5;color:var(--dsw-alias-state-error-primary);overflow-wrap:anywhere}",
-      ".sp-mono{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;line-height:1.5;overflow-wrap:anywhere}",
-      ".sp-diffList{margin:4px 0 0;padding-left:18px;font-size:12px;line-height:1.55;overflow-wrap:anywhere}",
-      ".sp-diffList li{margin:2px 0}",
-      ".sp-rowCard{border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-3);border-radius:12px;list-style:none;transition:border-color .16s}",
-      ".sp-rowCard:hover{border-color:var(--dsw-alias-label-dimmed)}",
-      ".sp-rowHeader{appearance:none;width:100%;font:inherit;color:inherit;text-align:left;cursor:pointer;background:none;border:0;border-radius:12px;align-items:center;gap:12px;padding:14px 16px;display:flex}",
-      ".sp-rowHeader:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:-2px}",
+      ".sp-usageCard{display:flex;flex-direction:column;padding:12px 0;border-bottom:0.5px solid var(--dsw-alias-border-l2);min-width:0}",
+      ".sp-usageCard:last-child{border-bottom:0}",
+      ".sp-usageHead{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}",
+      ".sp-empty{padding:14px 0;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);text-align:center}",
+      ".sp-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}",
+      ".sp-diffList{margin:4px 0 0;padding-left:18px;font-size:12px;line-height:1.6;overflow-wrap:anywhere;color:var(--dsw-alias-label-secondary)}",
+      ".sp-fileHidden{display:none}",
+      /* 旧宿主 plugins.row.config 回退卡片 */
+      ".sp-rowCard{border:0.5px solid var(--dsw-alias-settings-card-stroke);background:var(--dsw-alias-settings-card-fill);border-radius:var(--dsw-radius-xl);list-style:none;min-width:0}",
+      ".sp-rowHeader{appearance:none;width:100%;font:inherit;color:inherit;text-align:left;cursor:pointer;background:none;border:0;border-radius:var(--dsw-radius-xl);align-items:center;gap:12px;padding:14px 16px;display:flex;box-sizing:border-box}",
       ".sp-rowHeadText{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}",
-      ".sp-rowName{font-size:14px;font-weight:600;line-height:1.4;color:var(--dsw-alias-label-primary)}",
-      ".sp-rowDesc{font-size:12.5px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}",
-      ".sp-rowBody{border-top:1px solid var(--dsw-alias-border-l2);padding:12px 16px 14px;min-width:0}",
+      ".sp-rowDesc{font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary)}",
+      ".sp-rowBody{border-top:0.5px solid var(--dsw-alias-border-l2);padding:16px;min-width:0}",
       ".sp-chevron{color:var(--dsw-alias-label-tertiary);flex:none;transition:transform .16s}",
       ".sp-chevronOpen{transform:rotate(180deg)}",
-      ".sp-tri{display:flex;gap:6px;align-items:center;flex-wrap:wrap;min-width:0}",
-      ".sp-triMode{width:auto;min-width:84px;flex:none}",
-      ".sp-triInput{flex:1;min-width:140px}",
-      ".sp-fileHidden{display:none}",
-      ".sp-muted{color:var(--dsw-alias-label-tertiary)}"
+      "@media (max-width:767px){.sp-segTab{font-size:12px;padding:0 6px;height:30px}.sp-keyBody{padding-left:0}.sp-keyMeta{gap:4px}.sp-selectRow{width:150px}}"
     ].join("");
 
     function installStyles() {
@@ -1475,15 +1602,17 @@ window.__ModuleLoader__.load({
      * 基础渲染件
      * ------------------------------------------------------------------ */
 
+    /** tone: muted | outline | ok | warn | error | info */
     function Badge(props) {
       var tone = props.tone || "muted";
-      return h("span", { className: "sp-badge sp-badge-" + tone }, props.children);
+      var cls = tone === "muted" ? "sp-badge" : ("sp-badge sp-badge-" + tone);
+      return h("span", { className: cls }, props.children);
     }
 
     function statItem(label, value, strong, key) {
       return h("div", { className: "sp-stat", key: key },
         h("span", { className: "sp-statLabel" }, label),
-        h("span", { className: "sp-statValue" + (strong ? " sp-statValueStrong" : "") }, value));
+        h("span", { className: "sp-statValue", style: strong ? { fontWeight: "500" } : undefined }, value));
     }
 
     function switchButton(checked, onChange, label, disabled) {
@@ -1492,23 +1621,38 @@ window.__ModuleLoader__.load({
         role: "switch",
         "aria-checked": checked ? "true" : "false",
         "aria-label": label,
-        className: "sp-switch" + (checked ? " sp-switchOn" : ""),
+        className: "sp-switch",
         disabled: disabled === true,
         onClick: function () { onChange(!checked); }
       }, h("span", { className: "sp-switchThumb" }));
     }
 
+    /** 官方风格的设置行（左标题+说明，右控件），用于卡片内。 */
+    function settingRow(label, control, hint, key) {
+      return h("div", { className: "sp-rowLine", key: key },
+        h("div", { className: "sp-rowText" },
+          h("span", { className: "sp-rowTitle" }, label),
+          hint != null ? h("span", { className: "sp-rowHint" }, hint) : null),
+        h("div", { className: "sp-rowControl" }, control));
+    }
+
     function switchRow(label, checked, onChange, hint, disabled) {
-      return h("div", { className: "sp-switchRow" },
-        h("div", { className: "sp-switchText" },
-          h("span", { className: "sp-switchLabel" }, label),
-          hint != null ? h("span", { className: "sp-hint" }, hint) : null),
-        switchButton(checked, onChange, label, disabled));
+      return settingRow(label, switchButton(checked, onChange, label, disabled), hint);
+    }
+
+    function groupCard(titleKey, descText, children, actionNode, key) {
+      return h("section", { className: "sp-group", key: key || titleKey },
+        titleKey != null ? h("div", { className: "sp-groupHead" },
+          h("div", { style: { minWidth: 0, flex: 1 } },
+            h("h3", { className: "sp-groupTitle" }, titleKey),
+            descText ? h("p", { className: "sp-groupDesc" }, descText) : null),
+          actionNode || null) : null,
+        h("div", { className: "sp-card" }, children));
     }
 
     function field(labelText, control, hint, key) {
       return h("div", { className: "sp-field", key: key },
-        h("span", { className: "sp-label" }, labelText),
+        h("div", { className: "sp-fieldHead" }, h("label", { className: "sp-label" }, labelText)),
         control,
         hint != null ? h("span", { className: "sp-hint" }, hint) : null);
     }
@@ -1545,12 +1689,61 @@ window.__ModuleLoader__.load({
         viewBox: "0 0 14 14",
         fill: "none",
         xmlns: "http://www.w3.org/2000/svg",
-        className: props.className,
+        className: props && props.className,
         "aria-hidden": true
-      }, h("path", { d: "M2.5 5L7 9.5L11.5 5", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round" }));
+      }, h("path", { d: "M2.5 5L7 9.5L11.5 5", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round" }));
     }
 
-    /** 设置导航图标：放大镜 + 加号（Key 池），跟随文字 currentColor。 */
+    /** 排序上移/下移小箭头。 */
+    function ArrowIcon(direction) {
+      var path = direction === "up" ? "M3.5 8.5L7 5L10.5 8.5" : "M3.5 5.5L7 9L10.5 5.5";
+      return h("svg", { width: 14, height: 14, viewBox: "0 0 14 14", fill: "none", "aria-hidden": true },
+        h("path", { d: path, stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round" }));
+    }
+
+    /** 官方 SegmentedTabs 同构的分段选择器（带滑动滑块与左右方向键导航）。 */
+    function SegmentedTabs(props) {
+      var items = props.items;
+      var activeIndex = Math.max(0, items.findIndex(function (it) { return it.id === props.value; }));
+      return h("div", {
+        className: "sp-segTabs",
+        role: "tablist",
+        "aria-label": props.label || "",
+        style: { gridTemplateColumns: "repeat(" + items.length + ", minmax(0, 1fr))" }
+      },
+        h("span", {
+          className: "sp-segIndicator",
+          "aria-hidden": true,
+          style: {
+            width: "calc((100% - 8px) / " + items.length + ")",
+            transform: "translateX(" + (activeIndex * 100) + "%)"
+          }
+        }),
+        items.map(function (item, index) {
+          return h("button", {
+            key: item.id,
+            type: "button",
+            role: "tab",
+            "aria-selected": item.id === props.value ? "true" : "false",
+            tabIndex: item.id === props.value ? 0 : -1,
+            className: "sp-segTab",
+            onClick: function () { props.onChange(item.id); },
+            onKeyDown: function (e) {
+              var next = -1;
+              if (e.key === "ArrowLeft") next = (index + items.length - 1) % items.length;
+              else if (e.key === "ArrowRight") next = (index + 1) % items.length;
+              else if (e.key === "Home") next = 0;
+              else if (e.key === "End") next = items.length - 1;
+              if (next !== -1) {
+                e.preventDefault();
+                props.onChange(items[next].id);
+              }
+            }
+          }, item.label);
+        }));
+    }
+
+    /** 设置弹窗导航图标：放大镜 + 加号（Key 池），跟随文字 currentColor。 */
     function SearchPoolIcon(props) {
       var size = props && Number.isFinite(props.size) ? Math.max(12, Math.min(32, props.size)) : 18;
       return h("svg", {
@@ -1563,9 +1756,9 @@ window.__ModuleLoader__.load({
         focusable: false,
         style: { display: "block" }
       },
-      h("circle", { cx: 10.5, cy: 10.5, r: 6.5, stroke: "currentColor", strokeWidth: 1.8 }),
-      h("path", { d: "M15.5 15.5L21 21", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round" }),
-      h("path", { d: "M10.5 7.5v6M7.5 10.5h6", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round" }));
+        h("circle", { cx: 10.5, cy: 10.5, r: 6.5, stroke: "currentColor", strokeWidth: 1.8 }),
+        h("path", { d: "M15.5 15.5L21 21", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round" }),
+        h("path", { d: "M10.5 7.5v6M7.5 10.5h6", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round" }));
     }
 
     /** 单例：scope（configForms 的 form）与 credentials API 由 apply 注入。 */
@@ -1587,7 +1780,7 @@ window.__ModuleLoader__.load({
     }
 
     /* ------------------------------------------------------------------ *
-     * 主设置界面（五个分区）
+     * 主设置界面（五个分区；包页「设置」标签页与设置弹窗共用）
      * ------------------------------------------------------------------ */
 
     function SearchPoolContent(props) {
@@ -1614,6 +1807,9 @@ window.__ModuleLoader__.load({
       var savingState = react.useState(false);
       var saving = savingState[0];
       var setSaving = savingState[1];
+      var instantFieldState = react.useState(null);
+      var instantField = instantFieldState[0];
+      var setInstantField = instantFieldState[1];
       var tabState = react.useState("overview");
       var tab = tabState[0];
       var setTab = tabState[1];
@@ -1626,9 +1822,18 @@ window.__ModuleLoader__.load({
       var confirmState = react.useState(null);
       var confirmDeleteUid = confirmState[0];
       var setConfirmDeleteUid = confirmState[1];
+      var providerPickState = react.useState("tavily");
+      var providerPick = providerPickState[0];
+      var setProviderPick = providerPickState[1];
       var advProviderState = react.useState("tavily");
       var advProvider = advProviderState[0];
       var setAdvProvider = advProviderState[1];
+      var expandedKeysState = react.useState({});
+      var expandedKeys = expandedKeysState[0];
+      var setExpandedKeys = expandedKeysState[1];
+      var schedOpenState = react.useState(false);
+      var schedOpen = schedOpenState[0];
+      var setSchedOpen = schedOpenState[1];
       var exportState = react.useState({ busy: false, error: null, notice: null });
       var exportInfo = exportState[0];
       var setExportInfo = exportState[1];
@@ -1648,14 +1853,18 @@ window.__ModuleLoader__.load({
       var credSeq = react.useRef(0);
       var usageSeq = react.useRef(0);
       var pendingReloadRef = react.useRef(false);
+      var lastConfigRef = react.useRef(null);
+      var mountedRef = react.useRef(true);
 
       var status = snapshot ? snapshot.status : "loading";
       var config = status === "ready" && snapshot && snapshot.value ? snapshot.value : null;
 
       react.useEffect(function () {
-        if (scope == null) return;
+        mountedRef.current = true;
+        if (scope == null) return function () { mountedRef.current = false; };
         setSnapshot(scope.getSnapshot());
-        return scope.subscribe(function () { setSnapshot(scope.getSnapshot()); });
+        var unsub = scope.subscribe(function () { setSnapshot(scope.getSnapshot()); });
+        return function () { mountedRef.current = false; unsub(); };
       }, []);
 
       function describeCredentials(refs, merge) {
@@ -1668,7 +1877,7 @@ window.__ModuleLoader__.load({
         }
         var seq = ++credSeq.current;
         api.describe(wanted).then(function (views) {
-          if (seq !== credSeq.current) return;
+          if (seq !== credSeq.current || !mountedRef.current) return;
           setCredentialViews(function (prev) {
             var next = merge ? Object.assign({}, prev) : {};
             wanted.forEach(function (ref) {
@@ -1683,14 +1892,21 @@ window.__ModuleLoader__.load({
         });
       }
 
+      // 外部配置更新同步：本地无未保存改动时自动跟随最新配置；有改动时保留草稿。
       react.useEffect(function () {
         if (config == null) return;
+        var prevConfig = lastConfigRef.current;
+        lastConfigRef.current = config;
         var force = pendingReloadRef.current === true;
         if (force) pendingReloadRef.current = false;
         describeCredentials(collectRefs(config), false);
-        setDraft(function (prev) {
-          if (prev == null || force) return editableCopy(config);
-          return prev;
+        setDraft(function (prevDraft) {
+          if (prevDraft == null || force || prevConfig == null) return editableCopy(config);
+          var userEdited = buildOps(prevDraft, prevConfig).length > 0 || Object.keys(secretDrafts).some(function (uid) {
+            return String(secretDrafts[uid] == null ? "" : secretDrafts[uid]).trim().length > 0;
+          });
+          if (!userEdited) return editableCopy(config);
+          return prevDraft;
         });
       }, [config]);
 
@@ -1727,7 +1943,7 @@ window.__ModuleLoader__.load({
           return Object.assign({}, prev, { status: prev && prev.data ? prev.status : "loading", error: null });
         });
         apiRequest("GET", "/usage").then(function (res) {
-          if (seq !== usageSeq.current) return;
+          if (seq !== usageSeq.current || !mountedRef.current) return;
           if (!res.ok) {
             setUsage({ status: "error", data: null, error: errorTextFor(res, t), httpStatus: res.status });
             return;
@@ -1740,6 +1956,7 @@ window.__ModuleLoader__.load({
         if (usageBusy) return;
         setUsageBusy(true);
         apiRequest("POST", "/usage/refresh", {}).then(function (res) {
+          if (!mountedRef.current) return;
           setUsageBusy(false);
           if (res.ok && res.data) {
             setUsage({ status: "ready", data: res.data || {}, error: null, httpStatus: res.status });
@@ -1755,19 +1972,21 @@ window.__ModuleLoader__.load({
         loadUsage();
       }, []);
 
+      var titleBlock = props.showHeader === true
+        ? h("div", { className: "sp-head", key: "head" },
+            h("h2", { className: "sp-title" }, t("title")),
+            h("p", { className: "sp-sub" }, t("subtitle")))
+        : null;
+
       if (status === "unavailable") {
         return h("div", { className: "sp-root" },
-          h("div", { className: "sp-head" },
-            h("h2", { className: "sp-title" }, t("title")),
-            h("p", { className: "sp-sub" }, t("subtitle"))),
+          titleBlock,
           h("div", { className: "sp-notice sp-noticeError", role: "alert" }, t("statusUnavailable")));
       }
 
       if (config == null || draft == null) {
         return h("div", { className: "sp-root" },
-          h("div", { className: "sp-head" },
-            h("h2", { className: "sp-title" }, t("title")),
-            h("p", { className: "sp-sub" }, t("subtitle"))),
+          titleBlock,
           h("p", { className: "sp-hint", role: "status" }, t("loading")));
       }
 
@@ -1781,11 +2000,40 @@ window.__ModuleLoader__.load({
         return buildOps(draft, config).length > 0 || hasSecretDrafts();
       }
 
+      var writable = snapshot.writable !== false;
+
       function patchDraft(patch) {
         setDraft(function (d) {
           return d == null ? d : Object.assign({}, d, patch);
         });
         setSaveNotice(null);
+        setSaveError(null);
+      }
+
+      /** 主开关即点即存：单独一次 mutate，不携带其它未保存草稿。 */
+      function toggleInstant(fieldName, value) {
+        if (instantField != null || saving || !writable || config == null) return;
+        var prevSnap = scope.getSnapshot();
+        setInstantField(fieldName);
+        setSaveError(null);
+        setSaveNotice(null);
+        setDraft(function (d) { return d == null ? d : Object.assign({}, d, { [fieldName]: value }); });
+        Promise.resolve(scope.mutate([{ op: "set", path: [fieldName], value: value }], prevSnap.revision)).then(function (ok) {
+          if (!mountedRef.current) return;
+          setInstantField(null);
+          if (ok === true) {
+            setSaveNotice(t("switchSaved"));
+          } else {
+            setSaveError(t("saveConflict"));
+            setDraft(editableCopy(scope.getSnapshot().value || config));
+          }
+        }).catch(function (error) {
+          if (!mountedRef.current) return;
+          setInstantField(null);
+          setSaveError(t("saveFailed") + "：" + String(error && error.message || error));
+          var cur = scope.getSnapshot();
+          if (cur && cur.status === "ready" && cur.value) setDraft(editableCopy(cur.value));
+        });
       }
 
       function patchProvider(providerId, patch) {
@@ -1798,6 +2046,7 @@ window.__ModuleLoader__.load({
           return Object.assign({}, d, { providers: providers });
         });
         setSaveNotice(null);
+        setSaveError(null);
       }
 
       function patchProviderKeys(providerId, keys) {
@@ -1812,10 +2061,24 @@ window.__ModuleLoader__.load({
         }));
       }
 
+      function toggleKeyExpanded(uid) {
+        setExpandedKeys(function (prev) {
+          var next = Object.assign({}, prev);
+          next[uid] = !next[uid];
+          return next;
+        });
+      }
+
       function addKey(providerId) {
         var current = draft.providers[providerId] || { keys: [] };
         var list = Array.isArray(current.keys) ? current.keys : [];
-        patchProviderKeys(providerId, list.concat([{ _uid: nextUid(providerId), enabled: true, apiKeyEnv: "", rpm: "60", remark: "" }]));
+        var item = { _uid: nextUid(providerId), enabled: true, apiKeyEnv: "", rpm: "60", remark: "" };
+        patchProviderKeys(providerId, list.concat([item]));
+        setExpandedKeys(function (prev) {
+          var next = Object.assign({}, prev);
+          next[item._uid] = true;
+          return next;
+        });
       }
 
       function removeKey(providerId, index) {
@@ -1843,17 +2106,25 @@ window.__ModuleLoader__.load({
           return Object.assign({}, d, { providers: providers });
         });
         setSaveNotice(null);
+        setSaveError(null);
       }
 
       function addCustom() {
+        var item = { _uid: nextUid("custom"), enabled: true, id: "", label: "", type: "searxng", baseURL: "", credentialRef: "", rpm: "60", headersText: "" };
         setDraft(function (d) {
           if (d == null) return d;
           var custom = Array.isArray(d.providers.custom) ? d.providers.custom.slice() : [];
-          custom.push({ _uid: nextUid("custom"), enabled: true, id: "", label: "", type: "searxng", baseURL: "", credentialRef: "", rpm: "60", headersText: "" });
+          custom.push(item);
           var providers = Object.assign({}, d.providers, { custom: custom });
           return Object.assign({}, d, { providers: providers });
         });
+        setExpandedKeys(function (prev) {
+          var next = Object.assign({}, prev);
+          next[item._uid] = true;
+          return next;
+        });
         setSaveNotice(null);
+        setSaveError(null);
       }
 
       function removeCustom(index) {
@@ -1892,6 +2163,7 @@ window.__ModuleLoader__.load({
           return next;
         });
         setSaveNotice(null);
+        setSaveError(null);
       }
 
       function secretTargets() {
@@ -1917,7 +2189,7 @@ window.__ModuleLoader__.load({
       }
 
       function save() {
-        if (draft == null || saving) return;
+        if (draft == null || saving || !writable) return;
         var validationError = validateDraft(draft, t);
         if (validationError != null) {
           setSaveError(validationError);
@@ -1980,6 +2252,7 @@ window.__ModuleLoader__.load({
             return true;
           });
         }).then(function () {
+          if (!mountedRef.current) return;
           var nextConfig = applyOps(config, ops);
           setSaving(false);
           setSecretDrafts({});
@@ -1988,6 +2261,7 @@ window.__ModuleLoader__.load({
           setDraft(editableCopy(nextConfig));
           describeCredentials(collectRefs(nextConfig), false);
         }).catch(function (error) {
+          if (!mountedRef.current) return;
           setSaving(false);
           if (error && error.conflict) setSaveError(error.message);
           else if (stage === "secrets") setSaveError(t("secretSetFailed") + "：" + String(error && error.message || error));
@@ -2028,6 +2302,7 @@ window.__ModuleLoader__.load({
             setExportPassword("");
           });
         }).catch(function (error) {
+          if (!mountedRef.current) return;
           setExportInfo({ busy: false, error: t("backupExportErrorPrefix") + String(error && error.message || error), notice: null });
         });
       }
@@ -2095,6 +2370,7 @@ window.__ModuleLoader__.load({
         if (importPassword !== "") body[PASSWORD_FIELD] = importPassword;
         setRestore(function (prev) { return Object.assign({}, prev, { busy: true, error: null, notice: null }); });
         apiRequest("POST", "/backup/restore", body).then(function (res) {
+          if (!mountedRef.current) return;
           if (!res.ok) {
             setRestore(function (prev) {
               return Object.assign({}, prev, { busy: false, error: t("backupRestorePreviewFailed") + errorTextFor(res, t), preview: null, fingerprint: null });
@@ -2123,6 +2399,7 @@ window.__ModuleLoader__.load({
         if (importPassword !== "") body[PASSWORD_FIELD] = importPassword;
         setRestore(function (prev) { return Object.assign({}, prev, { busy: true, error: null, notice: null }); });
         apiRequest("POST", "/backup/restore", body).then(function (res) {
+          if (!mountedRef.current) return;
           if (!res.ok) {
             setRestore(function (prev) {
               return Object.assign({}, prev, { busy: false, error: t("backupErrorPrefix") + errorTextFor(res, t) });
@@ -2144,24 +2421,7 @@ window.__ModuleLoader__.load({
         });
       }
 
-      function renderFeedback() {
-        var dirty = isDirty();
-        return h("div", { className: "sp-feedback" },
-          saveError != null ? h("div", { className: "sp-notice sp-noticeError", role: "alert" }, saveError) : null,
-          saveNotice != null && !dirty ? h("div", { className: "sp-notice sp-noticeOk", role: "status" }, saveNotice) : null);
-      }
-
-      function renderSaveBar() {
-        var dirty = isDirty();
-        return h("div", { className: "sp-footer" },
-          h("button", { type: "button", className: "sp-btn sp-btnPrimary", disabled: saving || !dirty, onClick: save }, saving ? t("saving") : t("save")),
-          h("button", { type: "button", className: "sp-btn", disabled: saving || !dirty, onClick: discard }, t("discard")),
-          h("span", { className: "sp-hint" }, dirty ? t("unsavedHint") : t("savedHint")));
-      }
-
-      function selectedUsageItem(providerId) {
-        return findUsageItem(usage && usage.data, providerId);
-      }
+      /* ---------------- 通用状态与小组件 ---------------- */
 
       function configuredStats(cfg) {
         var providers = cfg && cfg.providers && typeof cfg.providers === "object" ? cfg.providers : {};
@@ -2190,12 +2450,29 @@ window.__ModuleLoader__.load({
         if (config && config.enabled === false) return { tone: "muted", label: t("overallDisabled") };
         var stats = configuredStats(config);
         if (stats.providerCount === 0 && stats.enabledKeys === 0) return { tone: "warn", label: t("overallNoKeys") };
-        if (usage.status === "loading" || usage.status === "idle") return { tone: "muted", label: t("overallChecking") };
+        if (usage.status === "loading" || usage.status === "idle") return { tone: "info", label: t("overallChecking") };
         if (usage.status === "error") return { tone: "warn", label: t("overallUnknown") };
         var items = usage.data && Array.isArray(usage.data.providers) ? usage.data.providers : [];
         var degraded = items.some(function (item) { return item && (item.status === "error" || item.status === "partial"); });
         if (degraded) return { tone: "warn", label: t("overallDegraded") };
         return { tone: "ok", label: t("overallEnabled") };
+      }
+
+      function renderFeedback() {
+        if (saveError == null && saveNotice == null) return null;
+        return h("div", { className: "sp-feedback" },
+          saveError != null ? h("div", { className: "sp-notice sp-noticeError", role: "alert", key: "err" }, h("span", null, saveError)) : null,
+          saveNotice != null && !isDirty() ? h("div", { className: "sp-notice sp-noticeOk", role: "status", key: "ok" }, h("span", null, saveNotice)) : null);
+      }
+
+      function renderSaveBar(showCleanHint) {
+        var dirty = isDirty();
+        if (!dirty && showCleanHint !== true && saveError == null && saveNotice == null) return null;
+        return h("div", { className: "sp-footer", key: "savebar" },
+          h("span", { className: "sp-footerMsg" + (dirty ? " sp-footerMsgDirty" : "") },
+            dirty ? t("unsavedHint") : (writable ? t("savedHint") : t("readOnlyHint"))),
+          dirty ? h("button", { type: "button", className: "sp-btn", disabled: saving, onClick: discard }, t("discard")) : null,
+          dirty ? h("button", { type: "button", className: "sp-btn sp-btnPrimary", disabled: saving || !writable, onClick: save }, saving ? t("saving") : t("save")) : null);
       }
 
       function localRequestsText(local) {
@@ -2207,14 +2484,16 @@ window.__ModuleLoader__.load({
         });
       }
 
-      function localTotalText() {
-        var totals = usage.data && usage.data.totals && usage.data.totals.localRequests ? usage.data.totals.localRequests : null;
-        if (totals) return numberText(totals.total, "0");
-        return t("usageNotAvailable");
+
+      function customUsageItems() {
+        var items = usage.data && Array.isArray(usage.data.providers) ? usage.data.providers : [];
+        return items.filter(function (item) {
+          return item && typeof item.provider === "string" && PROVIDER_ORDER.indexOf(item.provider) === -1 && item.provider !== "custom";
+        });
       }
 
       function quotaRow(providerId, label) {
-        var item = selectedUsageItem(providerId);
+        var item = findUsageItem(usage && usage.data, providerId);
         if (providerId === "custom" && item == null) {
           var customItems = customUsageItems();
           if (customItems.length > 0) {
@@ -2231,15 +2510,9 @@ window.__ModuleLoader__.load({
                 localTotal.failed += Number(entry.localRequests.failed) || 0;
               }
             });
-            item = {
-              provider: "custom",
-              queryable: anyQueryable,
-              status: anyError ? "partial" : (anyQueryable ? "ok" : "unsupported"),
-              localRequests: localTotal
-            };
+            item = { provider: "custom", queryable: anyQueryable, status: anyError ? "partial" : (anyQueryable ? "ok" : "unsupported"), localRequests: localTotal };
           }
         }
-        var stats = configuredStats(config);
         var configured = false;
         if (providerId === "custom") {
           configured = Array.isArray(config.providers && config.providers.custom) && config.providers.custom.some(function (c) { return c && c.enabled !== false; });
@@ -2251,280 +2524,325 @@ window.__ModuleLoader__.load({
         var badgeTone = "muted";
         var badgeLabel = t("usageStatusUnknown");
         var text = t("quotaUnknown");
+        var pct = null;
         if (!configured) {
           badgeLabel = t("statusUnconfigured");
           text = t("quotaNotConfigured");
         } else if (item == null) {
-          badgeLabel = stats.providerCount > 0 ? t("quotaUnknown") : t("usageStatusUnknown");
+          badgeLabel = t("quotaUnknown");
         } else if (item.queryable === true && typeof item.used === "number" && typeof item.limit === "number") {
           badgeTone = usageStatusTone(item.status);
           badgeLabel = t(usageStatusKey(item.status));
+          pct = progressInfo(item.used, item.limit);
           text = t("quotaUsedOf", { used: numberText(item.used, "—"), limit: numberText(item.limit, "—") });
           if (typeof item.remaining === "number") text += " · " + t("quotaRemaining", { remaining: numberText(item.remaining, "—") });
         } else {
           badgeTone = usageStatusTone(item.status);
           badgeLabel = t(usageStatusKey(item.status));
           if (item.localRequests && typeof item.localRequests.total === "number") text = t("localRequests", {
-            total: numberText(item.localRequests.total, "0"),
-            ok: numberText(item.localRequests.ok, "0"),
-            failed: numberText(item.localRequests.failed, "0")
+            total: numberText(item.localRequests.total, "0"), ok: numberText(item.localRequests.ok, "0"), failed: numberText(item.localRequests.failed, "0")
           });
-          else if (item.message) text = String(item.message);
           else if (item.status === "unsupported" || item.queryable === false) text = t("quotaUnsupported");
         }
+        var barClass = "sp-progressBar" + (pct && pct.raw >= 100 ? " sp-progressBarError" : (pct && pct.raw >= 80 ? " sp-progressBarWarn" : ""));
         return h("div", { className: "sp-quotaRow", key: providerId },
-          h("span", { className: "sp-quotaName" }, label),
-          h(Badge, { tone: badgeTone }, badgeLabel),
-          h("span", { className: "sp-quotaText" }, text));
+          h("div", { className: "sp-quotaTop" },
+            h("span", { className: "sp-quotaName" }, label),
+            h("span", { className: "sp-quotaText" }, text),
+            h(Badge, { tone: badgeTone }, badgeLabel)),
+          pct ? h("div", { className: "sp-progress" }, h("div", { className: barClass, style: { width: pct.width } })) : null);
       }
 
-      function customUsageItems() {
-        var items = usage.data && Array.isArray(usage.data.providers) ? usage.data.providers : [];
-        return items.filter(function (item) {
-          return item && typeof item.provider === "string" && PROVIDER_ORDER.indexOf(item.provider) === -1 && item.provider !== "custom";
-        });
+      function renderPriorityControl() {
+        var order = orderedPriorityList(draft.providerPriority);
+        return h("div", { className: "sp-field" },
+          h("div", { className: "sp-fieldHead" },
+            h("span", { className: "sp-label" }, t("priorityLabel")),
+            h("button", { type: "button", className: "sp-btn sp-btnGhost sp-btnSm", disabled: saving, onClick: function () { patchDraft({ providerPriority: ["tavily", "exa"] }); } }, t("priorityReset"))),
+          h("div", { className: "sp-panel", style: { padding: "4px 12px", marginTop: "4px" } },
+            h("div", { className: "sp-priorityList" }, order.map(function (id, idx) {
+              return h("div", { className: "sp-priorityRow", key: id },
+                h("span", { className: "sp-priorityIndex" }, String(idx + 1)),
+                h("span", { className: "sp-priorityName" }, providerLabel(id, t)),
+                idx < 2 ? h(Badge, { tone: "outline" }, t("priorityPrimaryTag")) : null,
+                h("div", { className: "sp-priorityActions" },
+                  h("button", {
+                    type: "button",
+                    className: "sp-btn sp-btnIcon sp-btnSm",
+                    disabled: saving || idx === 0,
+                    "aria-label": t("priorityUp", { name: providerLabel(id, t) }),
+                    title: t("priorityMoveUp"),
+                    onClick: function () { patchDraft({ providerPriority: moveInList(order, idx, -1) }); }
+                  }, ArrowIcon("up")),
+                  h("button", {
+                    type: "button",
+                    className: "sp-btn sp-btnIcon sp-btnSm",
+                    disabled: saving || idx === order.length - 1,
+                    "aria-label": t("priorityDown", { name: providerLabel(id, t) }),
+                    title: t("priorityMoveDown"),
+                    onClick: function () { patchDraft({ providerPriority: moveInList(order, idx, 1) }); }
+                  }, ArrowIcon("down"))));
+            }))),
+          h("p", { className: "sp-hint" }, t("priorityHintNew")));
       }
+
+      /* ---------------- 概览 ---------------- */
 
       function renderOverview() {
-        var stats = configuredStats(config);
         var overall = overallStatus();
-        var quotaUpdated = usage.data ? formatTime(usage.data.updatedAt, t("usageNotAvailable")) : t("usageNotAvailable");
+        var stats = configuredStats(config);
         var customItems = customUsageItems();
-        var children = [
-          h("div", { className: "sp-card", key: "status" },
-            h("div", { className: "sp-rowBetween" },
-              h("div", null,
-                h("h3", { className: "sp-sectionTitle" }, t("overviewStatusTitle")),
-                h("p", { className: "sp-sectionDesc" }, t("overviewStatusDesc"))),
-              h(Badge, { tone: overall.tone }, overall.label)),
-            h("div", { className: "sp-statGrid" },
-              statItem(t("configuredProviders"), String(stats.providerCount), false, "providers"),
-              statItem(t("configuredKeys"), String(stats.enabledKeys), false, "keys"),
-              statItem(t("totalRequests"), localTotalText(), false, "requests"),
-              statItem(t("lastUsageAt"), quotaUpdated, false, "updated"))),
-          h("div", { className: "sp-card", key: "switches" },
-            h("h3", { className: "sp-sectionTitle" }, t("overviewSwitchesTitle")),
-            h("p", { className: "sp-sectionDesc" }, t("overviewSwitchesDesc")),
-            switchRow(t("masterSwitch"), draft.enabled, function (v) { patchDraft({ enabled: v }); }, t("masterSwitchHint")),
-            switchRow(t("searchSwitch"), draft.searchEnabled, function (v) { patchDraft({ searchEnabled: v }); }, t("searchSwitchHint")),
-            switchRow(t("fetchSwitch"), draft.fetchEnabled, function (v) { patchDraft({ fetchEnabled: v }); }, t("fetchSwitchHint"))),
-          h("div", { className: "sp-card", key: "fallback" },
-            h("h3", { className: "sp-sectionTitle" }, t("fallbackTitle")),
-            h("p", { className: "sp-sectionDesc" }, t("fallbackDesc")),
-            switchRow(t("searchFallback"), draft.fallbackToOfficial, function (v) { patchDraft({ fallbackToOfficial: v }); }, t("searchFallbackHint")),
-            switchRow(t("fetchFallback"), draft.fetchFallbackToOfficial, function (v) { patchDraft({ fetchFallbackToOfficial: v }); }, t("fetchFallbackHint")),
-            field(t("strategyLabel"), selectControl([
+        var masterOff = draft.enabled === false;
+        var overviewChildren = [
+          h("div", { className: "sp-statusBar", key: "statusBar" },
+            h("div", { className: "sp-statusLeft" },
+              h(Badge, { tone: overall.tone }, overall.label),
+              h("span", { className: "sp-statusSummary" }, t("overviewSummaryLine", {
+                providers: String(stats.providerCount),
+                keys: String(stats.enabledKeys),
+                local: numberText(usage.data && usage.data.totals && usage.data.totals.localRequests ? usage.data.totals.localRequests.total : 0, "0")
+              })))),
+          groupCard(t("overviewSwitchesTitle"), t("instantHint"), [
+            switchRow(t("masterSwitch"), draft.enabled, function (v) { toggleInstant("enabled", v); }, t("masterSwitchHint"), instantField != null || saving || !writable, "master"),
+            switchRow(t("searchSwitch"), draft.searchEnabled, function (v) { toggleInstant("searchEnabled", v); }, masterOff ? t("subSwitchMasterOffHint") : t("searchSwitchHint"), instantField != null || saving || !writable, "search"),
+            switchRow(t("fetchSwitch"), draft.fetchEnabled, function (v) { toggleInstant("fetchEnabled", v); }, masterOff ? t("subSwitchMasterOffHint") : t("fetchSwitchHint"), instantField != null || saving || !writable, "fetch")
+          ], null, "switches"),
+          groupCard(t("fallbackTitle"), t("fallbackDesc"), [
+            switchRow(t("searchFallback"), draft.fallbackToOfficial, function (v) { patchDraft({ fallbackToOfficial: v }); }, t("searchFallbackHint"), false, "sfb"),
+            switchRow(t("fetchFallback"), draft.fetchFallbackToOfficial, function (v) { patchDraft({ fetchFallbackToOfficial: v }); }, t("fetchFallbackHint"), false, "ffb"),
+            settingRow(t("strategyLabel"), selectControl([
               { value: "weighted-round-robin", label: t("strategyWeighted") },
               { value: "least-used", label: t("strategyLeastUsed") }
-            ], draft.strategy, function (v) { patchDraft({ strategy: v }); }, t("strategyLabel")), t("strategyHint")),
-            field(t("priorityLabel"), textInput(draft.providerPriority.join(", "), "tavily, exa", function (v) {
-              var parts = parseList(v);
-              patchDraft({ providerPriority: parts.length > 0 ? parts : ["tavily", "exa"] });
-            }, t("priorityLabel")), t("priorityHint"))),
-          h("div", { className: "sp-card", key: "quota" },
-            h("div", { className: "sp-rowBetween" },
-              h("div", null,
-                h("h3", { className: "sp-sectionTitle" }, t("overviewQuotaTitle")),
-                h("p", { className: "sp-sectionDesc" }, t("overviewQuotaDesc"))),
-              h("button", { type: "button", className: "sp-btn", onClick: function () { setTab("usage"); } }, t("viewUsage"))),
-            PROVIDER_ORDER.map(function (id) { return quotaRow(id, providerLabel(id, t)); }),
-            customItems.length > 0 || (config.providers && Array.isArray(config.providers.custom) && config.providers.custom.length > 0)
-              ? quotaRow("custom", t("providerCustom"))
-              : null),
-          h("details", { className: "sp-details", key: "scheduler" },
-            h("summary", { className: "sp-detailsSummary" }, t("schedulerDetails")),
-            h("div", { className: "sp-detailsBody" },
-              h("p", { className: "sp-hint" }, t("schedulerHint")),
-              h("div", { className: "sp-grid" },
-                field(t("allowedFails"), textInput(draft.allowedFails, "3", function (v) { patchDraft({ allowedFails: v }); }, t("allowedFails"), { inputMode: "numeric" }), null),
-                field(t("cooldownMs"), textInput(draft.cooldownMs, "30000", function (v) { patchDraft({ cooldownMs: v }); }, t("cooldownMs"), { inputMode: "numeric" }), null),
-                field(t("retryAfterFallbackMs"), textInput(draft.retryAfterFallbackMs, "1000", function (v) { patchDraft({ retryAfterFallbackMs: v }); }, t("retryAfterFallbackMs"), { inputMode: "numeric" }), null),
-                field(t("requestTimeoutMs"), textInput(draft.requestTimeoutMs, "20000", function (v) { patchDraft({ requestTimeoutMs: v }); }, t("requestTimeoutMs"), { inputMode: "numeric" }), null),
-                field(t("usageCacheMs"), textInput(draft.usageCacheMs, "300000", function (v) { patchDraft({ usageCacheMs: v }); }, t("usageCacheMs"), { inputMode: "numeric" }), null),
-                field(t("quotaReserveCredits"), textInput(draft.quotaReserveCredits, "2", function (v) { patchDraft({ quotaReserveCredits: v }); }, t("quotaReserveCredits"), { inputMode: "numeric" }), null),
-                field(t("quotaExhaustedHours"), textInput(draft.quotaExhaustedHours, "720", function (v) { patchDraft({ quotaExhaustedHours: v }); }, t("quotaExhaustedHours"), { inputMode: "numeric" }), null)),
-              h("p", { className: "sp-hint" }, t("schedulerHint2")))),
-          renderSaveBar()
+            ], draft.strategy, function (v) { patchDraft({ strategy: v }); }, t("strategyLabel"), "sp-selectRow"), t("strategyHint"), "strategy"),
+            renderPriorityControl(),
+            h("details", { className: "sp-details", key: "scheduler", open: schedOpen, onToggle: function (e) { setSchedOpen(!!(e && e.currentTarget && e.currentTarget.open)); } },
+              h("summary", { className: "sp-detailsSummary" },
+                h("span", null, t("schedulerDetails")),
+                h(Chevron, { className: "sp-chevron" + (schedOpen ? " sp-chevronOpen" : "") })),
+              h("div", { className: "sp-detailsBody" },
+                h("p", { className: "sp-hint", style: { paddingBottom: "4px" } }, t("schedulerHint")),
+                h("div", { className: "sp-grid" },
+                  field(t("allowedFails"), textInput(draft.allowedFails, "3", function (v) { patchDraft({ allowedFails: v }); }, t("allowedFails"), { inputMode: "numeric" }), null),
+                  field(t("cooldownMs"), textInput(draft.cooldownMs, "30000", function (v) { patchDraft({ cooldownMs: v }); }, t("cooldownMs"), { inputMode: "numeric" }), null),
+                  field(t("retryAfterFallbackMs"), textInput(draft.retryAfterFallbackMs, "1000", function (v) { patchDraft({ retryAfterFallbackMs: v }); }, t("retryAfterFallbackMs"), { inputMode: "numeric" }), null),
+                  field(t("requestTimeoutMs"), textInput(draft.requestTimeoutMs, "20000", function (v) { patchDraft({ requestTimeoutMs: v }); }, t("requestTimeoutMs"), { inputMode: "numeric" }), null),
+                  field(t("usageCacheMs"), textInput(draft.usageCacheMs, "300000", function (v) { patchDraft({ usageCacheMs: v }); }, t("usageCacheMs"), { inputMode: "numeric" }), null),
+                  field(t("quotaReserveCredits"), textInput(draft.quotaReserveCredits, "2", function (v) { patchDraft({ quotaReserveCredits: v }); }, t("quotaReserveCredits"), { inputMode: "numeric" }), null),
+                  field(t("quotaExhaustedHours"), textInput(draft.quotaExhaustedHours, "720", function (v) { patchDraft({ quotaExhaustedHours: v }); }, t("quotaExhaustedHours"), { inputMode: "numeric" }), null)),
+                h("p", { className: "sp-hint" }, t("schedulerHint2"))))
+          ], null, "fallback"),
+          groupCard(t("overviewQuotaTitle"), null, [
+            h("div", { className: "sp-quotaList", key: "qlist" },
+              PROVIDER_ORDER.map(function (id) { return quotaRow(id, providerLabel(id, t)); }).concat(
+                customItems.length > 0 || (config.providers && Array.isArray(config.providers.custom) && config.providers.custom.length > 0)
+                  ? [quotaRow("custom", t("providerCustom"))] : []))
+          ], h("button", { type: "button", className: "sp-btn sp-btnGhost sp-btnSm", onClick: function () { setTab("usage"); loadUsage(); } }, t("viewUsage")), "quota"),
+          renderSaveBar(false)
         ];
-        return h("div", { className: "sp-section" }, children);
+        return h("div", { className: "sp-section", key: "overview" }, overviewChildren);
       }
 
-      function statusForRef(ref, anonymousTextKey, unconfiguredTextKey) {
+      /* ---------------- 供应商与 Key ---------------- */
+
+      function statusForRef(ref, anonymousTextKey) {
         var trimmed = String(ref == null ? "" : ref).trim();
         if (trimmed === "") {
-          return { configured: false, writable: true, label: anonymousTextKey ? t("statusAnonymous") : t("statusNoRef"), tone: "muted", placeholder: anonymousTextKey ? t(anonymousTextKey) : t("keySecretPlaceholder") };
+          return { configured: false, writable: true, label: anonymousTextKey ? t("statusAnonymous") : t("statusNoRef"), tone: "outline", placeholder: anonymousTextKey ? t(anonymousTextKey) : t("keySecretPlaceholder") };
         }
         var view = credentialViews[trimmed];
         var configured = !!(view && view.configured);
-        var writable = !(view && view.writable === false);
+        var writableView = !(view && view.writable === false);
         return {
           configured: configured,
-          writable: writable,
+          writable: writableView,
           label: configured ? t("statusConfigured") : t("statusUnconfigured"),
-          tone: configured ? "ok" : "muted",
+          tone: configured ? "ok" : "warn",
           placeholder: configured ? t("keySecretConfigured") : t("keySecretUnconfigured")
         };
       }
 
-      function keyRow(provider, k, i) {
+      function keyItem(provider, k, i) {
         var ref = String(k.apiKeyEnv == null ? "" : k.apiKeyEnv);
         var anonymous = provider.id === "exa" || provider.id === "searxng";
-        var statusInfo = statusForRef(ref, anonymous ? (provider.id === "exa" ? "keySecretAnonymousExa" : "keySecretAnonymous") : null, null);
+        var statusInfo = statusForRef(ref, anonymous ? (provider.id === "exa" ? "keySecretAnonymousExa" : "keySecretAnonymous") : null);
         var secretUid = k._uid || (provider.id + ":" + String(i));
         var secretValue = secretDrafts[secretUid] != null ? secretDrafts[secretUid] : "";
         var view = credentialViews[String(ref).trim()];
         var secretDisabled = !!(view && view.writable === false);
-        return h("div", { className: "sp-keyRow" + (k.enabled === false ? " sp-keyRowDisabled" : ""), key: secretUid },
-          h("div", { className: "sp-keyHead" },
-            h("div", { className: "sp-keyTitle" },
-              h("span", { className: "sp-keyIndex" }, "#" + String(i + 1)),
-              h("span", { className: "sp-keyName" }, (k.remark && k.remark.length > 0) ? k.remark : (ref.length > 0 ? ref : t("unnamedKey"))),
-              h(Badge, { tone: statusInfo.tone }, statusInfo.label)),
-            h("div", { className: "sp-keyActions" },
-              h("span", { className: "sp-switchLabel" }, k.enabled === false ? t("keyEnabledOff") : t("keyEnabledOn")),
-              switchButton(k.enabled !== false, function (v) { updateKey(provider.id, i, { enabled: v }); }, t("keyEnabled")))),
-          h("div", { className: "sp-grid" },
-            field(t("keyRemark"), textInput(k.remark, t("keyRemarkPlaceholder"), function (v) {
-              updateKey(provider.id, i, { remark: v });
-            }, t("keyRemark")), null),
-            field(t("keyRef"), textInput(k.apiKeyEnv, anonymous ? t("keyRefPlaceholderExa") : t("keyRefPlaceholder"), function (v) {
-              updateKey(provider.id, i, { apiKeyEnv: v });
-            }, t("keyRef"), {
-              onBlur: function () { describeCredentials(collectRefs(draft), false); }
-            }), t("keyRefHint")),
-            field(t("keyRpm"), textInput(k.rpm, "60", function (v) {
-              updateKey(provider.id, i, { rpm: v });
-            }, t("keyRpm"), { inputMode: "numeric" }), (!anonymous || ref.trim() !== "") ? null : t("keyRpmAnonymousHint")),
-            field(t("keySecret"), h("input", {
-              type: "password",
-              className: "sp-input",
-              value: secretValue,
-              placeholder: statusInfo.placeholder,
-              autoComplete: "off",
-              disabled: secretDisabled,
-              "aria-label": t("keySecret"),
-              onChange: function (e) { updateSecretDraft(secretUid, e.target.value); }
-            }), t("keySecretHint"))),
-          h("div", { className: "sp-row" },
-            h("span", { className: "sp-hint" }, t("keyRefInvalidHint")),
-            h("div", { className: "sp-grow" }),
-            h("button", {
-              type: "button",
-              className: "sp-btn" + (confirmDeleteUid === secretUid ? " sp-btnDanger" : ""),
-              onClick: function () {
-                if (confirmDeleteUid === secretUid) removeKey(provider.id, i);
-                else setConfirmDeleteUid(secretUid);
-              }
-            }, confirmDeleteUid === secretUid ? t("confirmDelete") : t("delete"))));
+        var open = expandedKeys[secretUid] === true;
+        var displayName = (k.remark && k.remark.length > 0) ? k.remark : (ref.trim().length > 0 ? ref : (anonymous ? t("statusAnonymous") : t("unnamedKey")));
+        var subParts = [];
+        if (ref.trim() !== "" && displayName !== ref.trim()) subParts.push(ref);
+        subParts.push("RPM " + String(k.rpm || "60"));
+        if (!open) subParts.push(statusInfo.configured ? t("statusConfiguredShort") : statusInfo.label);
+
+        return h("div", { className: "sp-keyItem" + (k.enabled === false ? " sp-keyDisabled" : ""), key: secretUid },
+          h("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+            h("button", { type: "button", className: "sp-keySummary", style: { flex: 1, width: "auto" }, "aria-expanded": open ? "true" : "false", onClick: function () { toggleKeyExpanded(secretUid); } },
+              h("span", { className: "sp-keyRank" }, String(i + 1)),
+              h("span", { className: "sp-keyMain" },
+                h("span", { className: "sp-keyName" }, displayName),
+                h("span", { className: "sp-keySub" }, subParts.join(" · "))),
+              h("span", { className: "sp-keyMeta" },
+                h(Badge, { tone: statusInfo.tone }, statusInfo.label),
+                h(Chevron, { className: "sp-chevron" + (open ? " sp-chevronOpen" : "") }))),
+            switchButton(k.enabled !== false, function (v) { updateKey(provider.id, i, { enabled: v }); }, t("keyEnabled"))),
+          open ? h("div", { className: "sp-keyBody" },
+            h("div", { className: "sp-panel", style: { padding: "0 14px" } },
+              h("div", { className: "sp-grid" },
+                field(t("keyRemark"), textInput(k.remark, t("keyRemarkPlaceholder"), function (v) { updateKey(provider.id, i, { remark: v }); }, t("keyRemark")), null),
+                field(t("keyRpm"), textInput(k.rpm, "60", function (v) { updateKey(provider.id, i, { rpm: v }); }, t("keyRpm"), { inputMode: "numeric" }), (!anonymous || ref.trim() !== "") ? null : t("keyRpmAnonymousHint"))),
+              field(t("keyRef"), textInput(k.apiKeyEnv, anonymous ? t("keyRefPlaceholderExa") : t("keyRefPlaceholder"), function (v) {
+                updateKey(provider.id, i, { apiKeyEnv: v });
+              }, t("keyRef"), { onBlur: function () { describeCredentials(collectRefs(draft), false); } }), t("keyRefHint")),
+              field(t("keySecret"), h("input", {
+                type: "password",
+                className: "sp-input",
+                value: secretValue,
+                placeholder: statusInfo.placeholder,
+                autoComplete: "new-password",
+                disabled: secretDisabled,
+                "aria-label": t("keySecret"),
+                onChange: function (e) { updateSecretDraft(secretUid, e.target.value); }
+              }), t("keySecretHint")),
+              renderKeyFooter(secretUid, function () { removeKey(provider.id, i); }))) : null);
       }
 
-      function providerCard(provider) {
-        var pState = draft.providers[provider.id] || { keys: [], advanced: {} };
+      function renderKeyFooter(uid, onRemove) {
+        var confirming = confirmDeleteUid === uid;
+        return h("div", { className: "sp-field", style: { borderBottom: 0, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: "8px", paddingBottom: "8px" } },
+          confirming ? h("button", { type: "button", className: "sp-btn sp-btnSm", onClick: function () { setConfirmDeleteUid(null); } }, t("cancel")) : null,
+          h("button", {
+            type: "button",
+            className: "sp-btn sp-btnSm" + (confirming ? " sp-btnDanger" : ""),
+            onClick: function () {
+              if (confirming) onRemove();
+              else setConfirmDeleteUid(uid);
+            }
+          }, confirming ? t("confirmDelete") : t("delete")));
+      }
+
+      function renderProviderDetail(id) {
+        if (id === "custom") return renderCustomDetail();
+        var meta = PROVIDER_META[id];
+        var pState = draft.providers[id] || { keys: [], advanced: {} };
         var keys = Array.isArray(pState.keys) ? pState.keys : [];
-        var meta = PROVIDER_META[provider.id];
         var children = [
-          h("div", { className: "sp-providerHead", key: "head" },
-            h("div", { className: "sp-grow" },
-              h("h4", { className: "sp-providerTitle" }, t(meta.label)),
-              h("p", { className: "sp-providerDesc" }, t(meta.desc))),
-            h(Badge, { tone: "muted" }, t("keyCount", { n: String(keys.length) })))
+          h("p", { className: "sp-rowHint", style: { padding: "10px 0 0", margin: 0 }, key: "desc" }, t(meta.desc))
         ];
-        if (provider.id === "searxng") {
+        if (id === "searxng") {
           children.push(field(t("searxngBaseURL"), textInput(pState.baseURL || "", t("searxngBaseURLPlaceholder"), function (v) {
             patchProvider("searxng", { baseURL: v });
           }, t("searxngBaseURL")), t("searxngBaseURLHint"), "baseURL"));
         }
-        if (keys.length === 0) {
-          children.push(h("div", { className: "sp-empty", key: "empty" }, provider.id === "searxng" ? t("searxngEmptyHint") : t("noKeys")));
-        } else {
-          children.push(h("div", { className: "sp-keyList", key: "keys" }, keys.map(function (k, i) { return keyRow(provider, k, i); })));
-        }
-        children.push(h("div", { className: "sp-row", key: "add" },
-          h("button", { type: "button", className: "sp-btn", onClick: function () { addKey(provider.id); } }, t("addKey", { provider: t(meta.label) }))));
-        return h("div", { className: "sp-provider", key: provider.id }, children);
+        children.push(keys.length === 0
+          ? h("div", { className: "sp-empty", key: "empty" }, id === "searxng" ? t("searxngEmptyHint") : t("noKeysHint"))
+          : h("div", { className: "sp-keyList", key: "keys" }, keys.map(function (k, i) { return keyItem({ id: id }, k, i); })));
+        return groupCard(providerLabel(id, t) + " · " + t("keyCount", { n: String(keys.length) }), null, children,
+          h("button", { type: "button", className: "sp-btn sp-btnSm", onClick: function () { addKey(id); } }, "+ " + t("addKeyShort", { provider: t(meta.label) })), "provider-" + id);
       }
 
-      function customRow(c, i) {
+      function customItem(c, i) {
         var credRef = String(c.credentialRef == null ? "" : c.credentialRef);
         var anonymous = c.type === "searxng";
-        var statusInfo = statusForRef(credRef, anonymous ? "keySecretAnonymous" : null, null);
+        var statusInfo = statusForRef(credRef, anonymous ? "keySecretAnonymous" : null);
         var secretUid = c._uid || ("custom:" + String(i));
         var secretValue = secretDrafts[secretUid] != null ? secretDrafts[secretUid] : "";
         var view = credentialViews[credRef.trim()];
         var secretDisabled = !!(view && view.writable === false);
-        var displayName = (c.label && c.label.length > 0) ? c.label : (c.id && c.id.length > 0 ? c.id : t("unnamedKey"));
-        return h("div", { className: "sp-keyRow" + (c.enabled === false ? " sp-keyRowDisabled" : ""), key: secretUid },
-          h("div", { className: "sp-keyHead" },
-            h("div", { className: "sp-keyTitle" },
-              h("span", { className: "sp-keyIndex" }, "#" + String(i + 1)),
-              h("span", { className: "sp-keyName" }, displayName),
-              h(Badge, { tone: statusInfo.tone }, statusInfo.label)),
-            h("div", { className: "sp-keyActions" },
-              h("span", { className: "sp-switchLabel" }, c.enabled === false ? t("keyEnabledOff") : t("keyEnabledOn")),
-              switchButton(c.enabled !== false, function (v) { patchCustom(i, { enabled: v }); }, t("customTitle")))),
-          h("div", { className: "sp-grid" },
-            field(t("customLabel"), textInput(c.label, t("customLabelPlaceholder"), function (v) { patchCustom(i, { label: v }); }, t("customLabel")), null),
-            field(t("customId"), textInput(c.id, t("customIdPlaceholder"), function (v) { patchCustom(i, { id: v }); }, t("customId")), t("customIdHint")),
-            field(t("customType"), selectControl(CUSTOM_TYPES.map(function (type) {
-              return { value: type, label: CUSTOM_TYPE_LABELS[type] || type };
-            }), c.type, function (v) { patchCustom(i, { type: v }); }, t("customType")), null),
-            field(t("customBaseURL"), textInput(c.baseURL, t("customBaseURLPlaceholder"), function (v) { patchCustom(i, { baseURL: v }); }, t("customBaseURL")), t("customBaseURLHint")),
-            field(t("customCredentialRef"), textInput(c.credentialRef, t("keyRefPlaceholder"), function (v) { patchCustom(i, { credentialRef: v }); }, t("customCredentialRef"), {
-              onBlur: function () { describeCredentials(collectRefs(draft), false); }
-            }), t("keyRefHint")),
-            field(t("customRpm"), textInput(c.rpm, "60", function (v) { patchCustom(i, { rpm: v }); }, t("customRpm"), { inputMode: "numeric" }), null),
-            field(t("keySecret"), h("input", {
-              type: "password",
-              className: "sp-input",
-              value: secretValue,
-              placeholder: statusInfo.placeholder,
-              autoComplete: "off",
-              disabled: secretDisabled,
-              "aria-label": t("keySecret"),
-              onChange: function (e) { updateSecretDraft(secretUid, e.target.value); }
-            }), t("keySecretHint"))),
-          field(t("customHeaders"), h("textarea", {
-            className: "sp-textarea sp-textareaSmall",
-            rows: 3,
-            value: c.headersText || "",
-            placeholder: t("customHeadersPlaceholder"),
-            "aria-label": t("customHeaders"),
-            onChange: function (e) { patchCustom(i, { headersText: e.target.value }); }
-          }), t("customHeadersHint")),
-          h("div", { className: "sp-row" },
-            h("div", { className: "sp-grow" }),
-            h("button", {
-              type: "button",
-              className: "sp-btn" + (confirmDeleteUid === secretUid ? " sp-btnDanger" : ""),
-              onClick: function () {
-                if (confirmDeleteUid === secretUid) removeCustom(i);
-                else setConfirmDeleteUid(secretUid);
-              }
-            }, confirmDeleteUid === secretUid ? t("confirmDelete") : t("delete"))));
+        var open = expandedKeys[secretUid] === true;
+        var displayName = (c.label && c.label.length > 0) ? c.label : (c.id && c.id.length > 0 ? c.id : t("customNewUntitled"));
+        return h("div", { className: "sp-keyItem" + (c.enabled === false ? " sp-keyDisabled" : ""), key: secretUid },
+          h("div", { style: { display: "flex", alignItems: "center", gap: "8px" } },
+            h("button", { type: "button", className: "sp-keySummary", style: { flex: 1, width: "auto" }, "aria-expanded": open ? "true" : "false", onClick: function () { toggleKeyExpanded(secretUid); } },
+              h("span", { className: "sp-keyRank" }, String(i + 1)),
+              h("span", { className: "sp-keyMain" },
+                h("span", { className: "sp-keyName" }, displayName),
+                h("span", { className: "sp-keySub" }, (CUSTOM_TYPE_LABELS[c.type] || c.type) + (c.baseURL ? " · " + c.baseURL : ""))),
+              h("span", { className: "sp-keyMeta" },
+                h(Badge, { tone: statusInfo.tone }, statusInfo.label),
+                h(Chevron, { className: "sp-chevron" + (open ? " sp-chevronOpen" : "") }))),
+            switchButton(c.enabled !== false, function (v) { patchCustom(i, { enabled: v }); }, t("customEnabled"))),
+          open ? h("div", { className: "sp-keyBody" },
+            h("div", { className: "sp-panel", style: { padding: "0 14px" } },
+              h("div", { className: "sp-grid" },
+                field(t("customLabel"), textInput(c.label, t("customLabelPlaceholder"), function (v) { patchCustom(i, { label: v }); }, t("customLabel")), null),
+                field(t("customId"), textInput(c.id, t("customIdPlaceholder"), function (v) { patchCustom(i, { id: v }); }, t("customId")), t("customIdHint")),
+                field(t("customType"), selectControl(CUSTOM_TYPES.map(function (type) {
+                  return { value: type, label: CUSTOM_TYPE_LABELS[type] || type };
+                }), c.type, function (v) { patchCustom(i, { type: v }); }, t("customType")), null),
+                field(t("customRpm"), textInput(c.rpm, "60", function (v) { patchCustom(i, { rpm: v }); }, t("customRpm"), { inputMode: "numeric" }), null)),
+              field(t("customBaseURL"), textInput(c.baseURL, t("customBaseURLPlaceholder"), function (v) { patchCustom(i, { baseURL: v }); }, t("customBaseURL")), t("customBaseURLHint")),
+              h("div", { className: "sp-grid" },
+                field(t("customCredentialRef"), textInput(c.credentialRef, t("keyRefPlaceholder"), function (v) { patchCustom(i, { credentialRef: v }); }, t("customCredentialRef"), {
+                  onBlur: function () { describeCredentials(collectRefs(draft), false); }
+                }), t("keyRefHint")),
+                field(t("keySecret"), h("input", {
+                  type: "password",
+                  className: "sp-input",
+                  value: secretValue,
+                  placeholder: statusInfo.placeholder,
+                  autoComplete: "new-password",
+                  disabled: secretDisabled,
+                  "aria-label": t("keySecret"),
+                  onChange: function (e) { updateSecretDraft(secretUid, e.target.value); }
+                }), t("keySecretHint"))),
+              field(t("customHeaders"), h("textarea", {
+                className: "sp-textarea sp-textareaSmall",
+                rows: 3,
+                value: c.headersText || "",
+                placeholder: t("customHeadersPlaceholder"),
+                "aria-label": t("customHeaders"),
+                onChange: function (e) { patchCustom(i, { headersText: e.target.value }); }
+              }), t("customHeadersHint")),
+              renderKeyFooter(secretUid, function () { removeCustom(i); }))) : null);
+      }
+
+      function renderCustomDetail() {
+        var custom = Array.isArray(draft.providers.custom) ? draft.providers.custom : [];
+        return groupCard(t("customTitle") + " · " + t("keyCount", { n: String(custom.length) }), t("customDesc"), [
+          custom.length === 0 ? h("div", { className: "sp-empty", key: "empty" }, t("customEmpty")) : null,
+          custom.length > 0 ? h("div", { className: "sp-keyList", key: "list" }, custom.map(function (c, i) { return customItem(c, i); })) : null,
+          h("div", { className: "sp-field", style: { borderBottom: 0, flexDirection: "row", justifyContent: "flex-start" }, key: "add" },
+            h("button", { type: "button", className: "sp-btn", onClick: addCustom }, "+ " + t("customAdd")))
+        ], null, "custom");
+      }
+
+      function renderProviderPicker(value, onPick, includeCustom) {
+        var items = includeCustom ? PROVIDER_PICKER_ITEMS : PROVIDER_ORDER;
+        return h("div", { className: "sp-providerBar", role: "group", "aria-label": t("providersTitle") }, items.map(function (id) {
+          var count = 0;
+          if (id === "custom") {
+            var list = (draft.providers && Array.isArray(draft.providers.custom)) ? draft.providers.custom : [];
+            count = list.filter(function (c) { return c && c.enabled !== false; }).length;
+          } else {
+            var p = (draft.providers && draft.providers[id]) || {};
+            count = Array.isArray(p.keys) ? p.keys.filter(function (k) { return k && k.enabled !== false; }).length : 0;
+          }
+          return h("button", {
+            key: id,
+            type: "button",
+            className: "sp-providerChip",
+            "aria-pressed": value === id ? "true" : "false",
+            onClick: function () { onPick(id); }
+          },
+            h("span", null, providerLabel(id, t)),
+            count > 0 ? h("span", { className: "sp-chipCount" }, String(count)) : null);
+        }));
       }
 
       function renderProviders() {
-        var custom = Array.isArray(draft.providers.custom) ? draft.providers.custom : [];
-        return h("div", { className: "sp-section" },
-          h("div", { className: "sp-sectionHead" },
-            h("div", null,
-              h("h3", { className: "sp-sectionTitle" }, t("providersTitle")),
-              h("p", { className: "sp-sectionDesc" }, t("providersDesc")))),
-          PROVIDER_ORDER.map(function (id) { return providerCard({ id: id }); }),
-          h("div", { className: "sp-provider", key: "custom" },
-            h("div", { className: "sp-providerHead" },
-              h("div", { className: "sp-grow" },
-                h("h4", { className: "sp-providerTitle" }, t("customTitle")),
-                h("p", { className: "sp-providerDesc" }, t("customDesc"))),
-              h(Badge, { tone: "muted" }, t("keyCount", { n: String(custom.length) }))),
-            custom.length === 0 ? h("div", { className: "sp-empty" }, t("customEmpty")) : null,
-            custom.map(function (c, i) { return customRow(c, i); }),
-            h("div", { className: "sp-row" },
-              h("button", { type: "button", className: "sp-btn", onClick: addCustom }, t("customAdd")))),
-          renderSaveBar());
+        var active = PROVIDER_PICKER_ITEMS.indexOf(providerPick) !== -1 ? providerPick : "tavily";
+        return h("div", { style: { display: "flex", flexDirection: "column", gap: 16 } },
+          renderProviderPicker(active, setProviderPick, true),
+          renderProviderDetail(active),
+          h("p", { className: "sp-hint" }, t("providersKeyHint")),
+          renderSaveBar(false));
       }
 
-      function triStateControl(value, modeOptions, textKey, inputType, placeholder, ariaLabel, onChange) {
+      /* ---------------- 高级功能 ---------------- */
+
+      function triStateControl(value, textKey, inputType, placeholder, ariaLabel, onChange) {
         var currentMode = value && value.mode ? value.mode : "auto";
         return h("div", { className: "sp-tri" },
           selectControl([
@@ -2556,63 +2874,47 @@ window.__ModuleLoader__.load({
         var label = t(def.label);
         var hint = def.hint ? t(def.hint) : null;
         if (def.kind === "switch") {
-          return switchRow(label, value === true, function (v) { setAdvanced(providerId, def.key, v); }, hint);
+          return settingRow(label, switchButton(value === true, function (v) { setAdvanced(providerId, def.key, v); }, label), hint, def.key);
         }
         if (def.kind === "select") {
           var options = def.options.map(function (opt) {
             return { value: opt, label: opt === "" ? t("providerParamsDefault") : t((def.optionLabels && def.optionLabels[opt]) || opt) };
           });
-          return field(label, selectControl(options, value, function (v) { setAdvanced(providerId, def.key, v); }, label), hint);
+          return settingRow(label, selectControl(options, value, function (v) { setAdvanced(providerId, def.key, v); }, label, "sp-selectRow"), hint, def.key);
         }
-        if (def.kind === "text") {
-          return field(label, textInput(value, t("placeholderOptional"), function (v) { setAdvanced(providerId, def.key, v); }, label), hint);
-        }
-        if (def.kind === "domainsList") {
-          return field(label, textInput(value, t("listPlaceholder"), function (v) { setAdvanced(providerId, def.key, v); }, label), hint);
+        if (def.kind === "text" || def.kind === "domainsList") {
+          return field(label, textInput(value, def.kind === "text" ? t("placeholderOptional") : t("listPlaceholder"), function (v) { setAdvanced(providerId, def.key, v); }, label), hint, def.key);
         }
         if (def.kind === "triDomains") {
-          return field(label, triStateControl(value, null, "text", "text", t("listPlaceholder"), label, function (v) {
-            setAdvanced(providerId, def.key, v);
-          }), hint);
+          return field(label, triStateControl(value, "text", "text", t("listPlaceholder"), label, function (v) { setAdvanced(providerId, def.key, v); }), hint, def.key);
         }
         if (def.kind === "dateTri") {
-          return field(label, triStateControl(value, null, "date", "date", "", label, function (v) {
-            setAdvanced(providerId, def.key, v);
-          }), hint);
+          return field(label, triStateControl(value, "date", "date", "", label, function (v) { setAdvanced(providerId, def.key, v); }), hint, def.key);
         }
         return null;
       }
 
       function renderAdvanced() {
-        var ids = PROVIDER_ORDER.filter(function (id) {
-          return (ADVANCED_FIELDS[id] || []).length > 0;
-        });
+        var ids = PROVIDER_ORDER.filter(function (id) { return (ADVANCED_FIELDS[id] || []).length > 0; });
         var active = ids.indexOf(advProvider) === -1 ? ids[0] : advProvider;
         var pState = draft.providers[active] || { advanced: {} };
         var defs = ADVANCED_FIELDS[active] || [];
-        return h("div", { className: "sp-section" },
-          h("div", { className: "sp-sectionHead" },
-            h("div", null,
-              h("h3", { className: "sp-sectionTitle" }, t("advancedTitle")),
-              h("p", { className: "sp-sectionDesc" }, t("advancedDesc")))),
-          h("div", { className: "sp-subTabs", role: "tablist" }, ids.map(function (id) {
-            return h("button", {
-              key: id,
-              type: "button",
-              role: "tab",
-              "aria-selected": id === active ? "true" : "false",
-              className: "sp-subTab" + (id === active ? " sp-subTabActive" : ""),
-              onClick: function () { setAdvProvider(id); }
-            }, providerLabel(id, t));
-          })),
-          h("div", { className: "sp-card" },
-            h("h4", { className: "sp-sectionTitle" }, providerLabel(active, t)),
-            defs.map(function (def) {
-              return h("div", { className: "sp-advField", key: def.key }, renderAdvancedField(active, def, pState.advanced ? pState.advanced[def.key] : undefined));
-            }),
-            h("p", { className: "sp-hint" }, t("advancedSaveHint"))),
-          renderSaveBar());
+        return h("div", { style: { display: "flex", flexDirection: "column", gap: 16 } },
+          renderProviderPicker(active, setAdvProvider, false),
+          h("p", { className: "sp-hint" }, t("advancedDesc")),
+          groupCard(providerLabel(active, t), t(metaDescKey(active)), defs.map(function (def) {
+            return renderAdvancedField(active, def, pState.advanced ? pState.advanced[def.key] : undefined);
+          }), null, "adv-" + active),
+          h("p", { className: "sp-hint" }, t("advancedSaveHint")),
+          renderSaveBar(false));
       }
+
+      function metaDescKey(id) {
+        var meta = PROVIDER_META[id];
+        return meta ? meta.desc : "providerTavilyDesc";
+      }
+
+      /* ---------------- 用量 ---------------- */
 
       function renderUsageItem(item, index) {
         var pct = progressInfo(item.used, item.limit);
@@ -2624,76 +2926,58 @@ window.__ModuleLoader__.load({
         if (item.period) lineParts.push(t("usagePeriod", { period: periodLabel(item.period, t) }));
         if (item.resetAt) lineParts.push(t("usageResetsAt", { time: formatTime(item.resetAt, t("usageNotAvailable")) }));
         var sourceKey = item.source === "api" ? "usageSourceApi" : (item.source === "local" ? "usageSourceLocal" : "usageSourceNone");
-        var sourceText = t("usageSource", { source: t(sourceKey) });
-        var updated = item.updatedAt ? t("usageUpdatedAt", { time: formatTime(item.updatedAt, t("usageNotAvailable")) }) : "";
+        var updated = item.updatedAt ? formatTime(item.updatedAt, t("usageNotAvailable")) : "";
         var barClass = "sp-progressBar" + (pct && pct.raw >= 100 ? " sp-progressBarError" : (pct && pct.raw >= 80 ? " sp-progressBarWarn" : ""));
-        return h("div", { className: "sp-card", key: String(item.provider || index) },
-          h("div", { className: "sp-rowBetween" },
-            h("div", null,
-              h("h4", { className: "sp-sectionTitle" }, label),
-              lineParts.length > 0 ? h("p", { className: "sp-sectionDesc" }, lineParts.join(" · ")) : null),
+        return h("div", { className: "sp-usageCard", key: String(item.provider || index) },
+          h("div", { className: "sp-usageHead" },
+            h("div", { style: { minWidth: 0, flex: 1 } },
+              h("div", { style: { fontSize: "13px", fontWeight: 500, lineHeight: "20px" } }, label),
+              lineParts.length > 0 ? h("p", { className: "sp-hint" }, lineParts.join(" · ")) : null),
             h(Badge, { tone: tone }, t(usageStatusKey(item.status)))),
-          h("div", { className: "sp-statGrid" },
+          item.queryable === true || pct ? h("div", { className: "sp-statGrid" },
             statItem(t("usageUsed"), numberText(item.used, t("usageNotAvailable")), false, "used"),
             statItem(t("usageLimit"), numberText(item.limit, t("usageNotAvailable")), false, "limit"),
             statItem(t("usageRemaining"), numberText(item.remaining, t("usageNotAvailable")), false, "remaining"),
-            statItem(t("usageProgress"), pct ? (String(Math.round(pct.value)) + "%") : t("usageNotAvailable"), false, "progress")),
-          h("div", { className: "sp-row" },
-            h("div", { className: "sp-progress" }, h("div", { className: barClass, style: { width: pct ? pct.width : "0%" } })),
-            h("span", { className: "sp-progressText" }, pct ? (String(Math.round(pct.value)) + "%") : t("usageNotAvailable"))),
-          unsupported
-            ? h("p", { className: "sp-hint" }, t("usageUnsupportedHint"))
-            : (item.message ? h("p", { className: "sp-hint" }, String(item.message)) : null),
-          item.localRequests ? h("p", { className: "sp-hint" }, localRequestsText(item.localRequests)) : null,
-          h("div", { className: "sp-rowBetween" },
-            h("span", { className: "sp-hint" }, sourceText + (updated !== "" ? " · " + updated : "")),
-            h("button", { type: "button", className: "sp-btn", disabled: usageBusy, onClick: refreshUsage }, t("usageRefresh"))));
-      }
-
-      function renderUsageTotals() {
-        var totals = usage.data && usage.data.totals ? usage.data.totals : null;
-        if (!totals) return null;
-        var local = totals.localRequests || null;
-        return h("div", { className: "sp-cardMuted", key: "totals" },
-          h("h4", { className: "sp-sectionTitle" }, t("usageTotals")),
-          h("div", { className: "sp-statGrid" },
-            statItem(t("usageUsed"), numberText(totals.used, t("usageNotAvailable")), true, "used"),
-            statItem(t("usageLimit"), numberText(totals.limit, t("usageNotAvailable")), true, "limit"),
-            statItem(t("usageRemaining"), numberText(totals.remaining, t("usageNotAvailable")), true, "remaining"),
-            statItem(t("totalRequests"), local ? numberText(local.total, "0") : t("usageNotAvailable"), true, "local")));
+            statItem(t("usageProgress"), pct ? (String(Math.round(pct.value)) + "%") : t("usageNotAvailable"), false, "progress")) : null,
+          pct ? h("div", { className: "sp-progress" }, h("div", { className: barClass, style: { width: pct.width } })) : null,
+          h("p", { className: "sp-hint", style: { marginTop: "6px" } },
+            (unsupported ? t("usageUnsupportedHint") + " " : (item.message ? String(item.message) + " " : "")) +
+            (item.localRequests ? localRequestsText(item.localRequests) + " · " : "") +
+            t("usageSource", { source: t(sourceKey) }) + (updated !== "" ? " · " + t("usageUpdatedAt", { time: updated }) : "")));
       }
 
       function renderUsage() {
         var data = usage.data || {};
         var items = Array.isArray(data.providers) ? data.providers : [];
-        var children = [
-          h("div", { className: "sp-sectionHead", key: "head" },
-            h("div", null,
-              h("h3", { className: "sp-sectionTitle" }, t("usageTitle")),
-              h("p", { className: "sp-sectionDesc" }, t("usageDesc"))),
-            h("div", { className: "sp-row" },
-              data.updatedAt ? h("span", { className: "sp-hint" }, t("usageUpdatedAt", { time: formatTime(data.updatedAt, t("usageNotAvailable")) })) : null,
-              h("button", { type: "button", className: "sp-btn", disabled: usageBusy || usage.status === "loading", onClick: refreshUsage }, usageBusy ? t("usageRefreshing") : t("usageRefreshAll"))))
-        ];
-        if (usage.status === "loading" && !usage.data) {
-          children.push(h("div", { className: "sp-notice", role: "status", key: "loading" }, t("usageLoading")));
-        }
-        if (usage.error != null) {
-          var errorText = usage.httpStatus === 404 ? t("usageUnavailable") : String(usage.error);
-          children.push(h("div", { className: "sp-notice sp-noticeError", role: "alert", key: "error" }, errorText));
-          children.push(h("div", { className: "sp-row", key: "retry" },
-            h("button", { type: "button", className: "sp-btn", onClick: loadUsage }, t("retry"))));
-        }
+        var totals = data.totals || null;
+        var local = totals && totals.localRequests ? totals.localRequests : null;
+        var headChildren = [];
+        headChildren.push(groupCard(t("usageTitle"), t("usageDesc"), [
+          h("div", { className: "sp-rowLine", key: "bar" },
+            h("div", { className: "sp-rowText" },
+              h("span", { className: "sp-rowTitle" }, data.updatedAt ? t("usageUpdatedAt", { time: formatTime(data.updatedAt, t("usageNotAvailable")) }) : t("usageNotAvailable")),
+              h("span", { className: "sp-rowHint" }, t("usageLoadHint"))),
+            h("div", { className: "sp-rowControl" },
+              h("button", { type: "button", className: "sp-btn", disabled: usageBusy || usage.status === "loading", onClick: refreshUsage }, usageBusy ? t("usageRefreshing") : t("usageRefreshAll")))),
+          usage.status === "loading" && !usage.data ? h("p", { className: "sp-hint", role: "status", style: { padding: "8px 0" }, key: "loading" }, t("usageLoading")) : null,
+          usage.error != null ? h("div", { className: "sp-field" },
+            h("div", { className: "sp-notice sp-noticeError", role: "alert" }, h("span", null, usage.httpStatus === 404 ? t("usageUnavailable") : String(usage.error))),
+            h("div", { style: { marginTop: "8px" } }, h("button", { type: "button", className: "sp-btn sp-btnSm", onClick: loadUsage }, t("retry")))) : null,
+          totals ? h("div", { className: "sp-statGrid" },
+            statItem(t("usageUsed"), numberText(totals.used, t("usageNotAvailable")), true, "used"),
+            statItem(t("usageLimit"), numberText(totals.limit, t("usageNotAvailable")), true, "limit"),
+            statItem(t("usageRemaining"), numberText(totals.remaining, t("usageNotAvailable")), true, "remaining"),
+            statItem(t("totalRequests"), local ? numberText(local.total, "0") : t("usageNotAvailable"), true, "local")) : null
+        ], null, "usage-top"));
         if (usage.data) {
-          children.push(renderUsageTotals());
-          if (items.length === 0) {
-            children.push(h("div", { className: "sp-empty", key: "empty" }, t("usageEmpty")));
-          } else {
-            children.push(h("div", { key: "items" }, items.map(function (item, i) { return renderUsageItem(item || {}, i); })));
-          }
+          headChildren.push(items.length === 0
+            ? h("div", { className: "sp-notice", key: "empty" }, h("span", null, t("usageEmpty")))
+            : groupCard(t("usageByProvider"), null, items.map(function (item, i) { return renderUsageItem(item || {}, i); }), null, "usage-list"));
         }
-        return h("div", { className: "sp-section" }, children);
+        return h("div", { style: { display: "flex", flexDirection: "column", gap: 20 } }, headChildren);
       }
+
+      /* ---------------- 备份与恢复 ---------------- */
 
       function diffEntryText(entry) {
         var path = String(entry && entry.path != null ? entry.path : "?");
@@ -2732,9 +3016,9 @@ window.__ModuleLoader__.load({
       function renderDiffGroup(titleKey, entries, tone) {
         var list = Array.isArray(entries) ? entries : [];
         if (list.length === 0) return null;
-        return h("div", { key: titleKey },
+        return h("div", { key: titleKey, className: "sp-field" },
           h("div", { className: "sp-row" },
-            h("span", { className: "sp-label sp-labelStrong" }, t(titleKey)),
+            h("span", { className: "sp-label", style: { flex: "none" } }, t(titleKey)),
             h(Badge, { tone: tone }, String(list.length))),
           h("ul", { className: "sp-diffList" }, list.map(function (entry, i) {
             return h("li", { key: i }, diffEntryText(entry));
@@ -2751,65 +3035,60 @@ window.__ModuleLoader__.load({
         var warnings = Array.isArray(preview.warnings) ? preview.warnings : [];
         var count = added.length + modified.length + removed.length;
         var meta = typeof preview.pluginVersion === "string" || typeof preview.formatVersion === "number"
-          ? t("backupFormat", { v: String(preview.formatVersion != null ? preview.formatVersion : "—"), pv: String(preview.pluginVersion || "—") })
-          : "";
+          ? t("backupFormat", { v: String(preview.formatVersion != null ? preview.formatVersion : "—"), pv: String(preview.pluginVersion || "—") }) : "";
         var children = [
-          h("div", { className: "sp-rowBetween", key: "head" },
-            h("div", null,
-              h("h4", { className: "sp-sectionTitle" }, t("backupPreviewTitle")),
-              h("p", { className: "sp-hint" }, preview.applied === true ? t("backupApplied") : t("backupPreviewDesc"))),
-            h("div", { className: "sp-row" },
-              h(Badge, { tone: "muted" }, preview.encrypted === true ? t("backupEncrypted") : t("backupPlain")),
-              h(Badge, { tone: count === 0 ? "muted" : "warn" }, t("backupDiffCount", { n: String(count) })))),
-          meta !== "" ? h("p", { className: "sp-hint", key: "meta" }, meta) : null
+          h("div", { className: "sp-field", key: "head" },
+            h("div", { className: "sp-fieldHead" },
+              h("span", { className: "sp-label" }, t("backupPreviewTitle")),
+              h("span", { className: "sp-row", style: { flex: "none" } },
+                h(Badge, { tone: "muted" }, preview.encrypted === true ? t("backupEncrypted") : t("backupPlain")),
+                h(Badge, { tone: count === 0 ? "muted" : "warn" }, t("backupDiffCount", { n: String(count) })))),
+            h("p", { className: "sp-hint" }, preview.applied === true ? t("backupApplied") : t("backupPreviewDesc")),
+            meta !== "" ? h("p", { className: "sp-hint" }, meta) : null)
         ];
         if (preview.changed === false || count === 0) {
-          children.push(h("div", { className: "sp-notice sp-noticeOk", key: "nochange" }, t("backupNoChanges")));
+          children.push(h("div", { className: "sp-field", key: "nochange" }, h("div", { className: "sp-notice sp-noticeOk" }, h("span", null, t("backupNoChanges")))));
         }
         children.push(renderDiffGroup("backupDiffAdded", added, "ok"));
         children.push(renderDiffGroup("backupDiffModified", modified, "warn"));
         children.push(renderDiffGroup("backupDiffRemoved", removed, "error"));
         if (warnings.length > 0) {
-          children.push(h("div", { key: "warnings" },
-            h("span", { className: "sp-label sp-labelStrong" }, t("backupWarnings")),
+          children.push(h("div", { className: "sp-field", key: "warnings" },
+            h("span", { className: "sp-label" }, t("backupWarnings")),
             h("ul", { className: "sp-diffList" }, warnings.map(function (warn, i) {
               return h("li", { key: i }, typeof warn === "string" ? warn : String(warn && (warn.message || warn.code) || JSON.stringify(warn)));
             }))));
         }
         if (preview.changed === true && preview.applied !== true) {
-          children.push(h("div", { className: "sp-row", key: "apply" },
-            h("button", { type: "button", className: "sp-btn sp-btnPrimary", disabled: restore.busy, onClick: applyRestore }, restore.busy ? t("backupApplying") : t("backupApply")),
-            h("span", { className: "sp-hint" }, t("backupApplyHint"))));
+          children.push(h("div", { className: "sp-field", key: "apply" },
+            h("div", { className: "sp-row" },
+              h("button", { type: "button", className: "sp-btn sp-btnPrimary", disabled: restore.busy, onClick: applyRestore }, restore.busy ? t("backupApplying") : t("backupApply")),
+              h("span", { className: "sp-hint" }, t("backupApplyHint")))));
         }
-        return h("div", { className: "sp-cardMuted", key: "preview" }, children);
+        return h("div", { className: "sp-panel", style: { marginTop: "8px" } }, children);
       }
 
       function renderBackup() {
-        return h("div", { className: "sp-section" },
-          h("div", { className: "sp-sectionHead" },
-            h("div", null,
-              h("h3", { className: "sp-sectionTitle" }, t("backupTitle")),
-              h("p", { className: "sp-sectionDesc" }, t("backupDesc")))),
-          h("div", { className: "sp-card" },
-            h("h4", { className: "sp-sectionTitle" }, t("backupExportTitle")),
-            h("p", { className: "sp-hint" }, t("backupExportDesc")),
+        return h("div", { style: { display: "flex", flexDirection: "column", gap: 20 } },
+          h("p", { className: "sp-hint" }, t("backupDesc")),
+          groupCard(t("backupExportTitle"), t("backupExportDesc"), [
             field(t("backupPassword"), h("input", {
               type: "password",
               className: "sp-input",
               value: exportPassword,
               placeholder: t("backupPasswordPlaceholder"),
-              autoComplete: "off",
+              autoComplete: "new-password",
               "aria-label": t("backupPassword"),
               onChange: function (e) { setExportPassword(e.target.value); }
             }), t("backupPasswordHint")),
-            h("div", { className: "sp-row" },
-              h("button", { type: "button", className: "sp-btn sp-btnPrimary", disabled: exportInfo.busy, onClick: doExport }, exportInfo.busy ? t("backupExporting") : t("backupExport")),
-              h("span", { className: "sp-hint" }, t("backupExportHint"))),
-            exportInfo.error != null ? h("div", { className: "sp-notice sp-noticeError", role: "alert" }, exportInfo.error) : null,
-            exportInfo.notice != null ? h("div", { className: "sp-notice sp-noticeOk", role: "status" }, exportInfo.notice) : null),
-          h("div", { className: "sp-card" },
-            h("h4", { className: "sp-sectionTitle" }, t("backupImportTitle")),
-            h("p", { className: "sp-hint" }, t("backupImportDesc")),
+            h("div", { className: "sp-field" },
+              h("div", { className: "sp-row" },
+                h("button", { type: "button", className: "sp-btn sp-btnPrimary", disabled: exportInfo.busy, onClick: doExport }, exportInfo.busy ? t("backupExporting") : t("backupExport")),
+                h("span", { className: "sp-hint" }, t("backupExportHint"))),
+              exportInfo.error != null ? h("div", { className: "sp-notice sp-noticeError", role: "alert", style: { marginTop: "8px" } }, h("span", null, exportInfo.error)) : null,
+              exportInfo.notice != null ? h("div", { className: "sp-notice sp-noticeOk", role: "status", style: { marginTop: "8px" } }, h("span", null, exportInfo.notice)) : null)
+          ], null, "export"),
+          groupCard(t("backupImportTitle"), t("backupImportDesc"), [
             field(t("backupPayload"), h("textarea", {
               className: "sp-textarea",
               rows: 6,
@@ -2818,7 +3097,7 @@ window.__ModuleLoader__.load({
               "aria-label": t("backupPayload"),
               onChange: function (e) { onImportTextChange(e.target.value); }
             }), null),
-            h("div", { className: "sp-row" },
+            h("div", { className: "sp-field" },
               h("input", {
                 ref: fileInputRef,
                 type: "file",
@@ -2828,24 +3107,25 @@ window.__ModuleLoader__.load({
                 "aria-hidden": "true",
                 onChange: onPickFile
               }),
-              h("button", { type: "button", className: "sp-btn", onClick: function () {
-                if (fileInputRef.current && typeof fileInputRef.current.click === "function") fileInputRef.current.click();
-              } }, t("backupPickFile"))),
+              h("div", { className: "sp-row" },
+                h("button", { type: "button", className: "sp-btn", onClick: function () {
+                  if (fileInputRef.current && typeof fileInputRef.current.click === "function") fileInputRef.current.click();
+                } }, t("backupPickFile")),
+                h("button", { type: "button", className: "sp-btn sp-btnPrimary", disabled: restore.busy, onClick: previewRestore }, restore.busy && !restore.preview ? t("backupPreviewing") : t("backupPreview")),
+                h("span", { className: "sp-hint" }, t("backupPreviewHint")))),
             field(t("backupPassword"), h("input", {
               type: "password",
               className: "sp-input",
               value: importPassword,
               placeholder: t("backupImportPasswordPlaceholder"),
-              autoComplete: "off",
-              "aria-label": t("backupPassword"),
+              autoComplete: "new-password",
+              "aria-label": t("backupImportPasswordPlaceholder"),
               onChange: function (e) { onImportPasswordChange(e.target.value); }
             }), t("backupImportPasswordHint")),
-            h("div", { className: "sp-row" },
-              h("button", { type: "button", className: "sp-btn", disabled: restore.busy, onClick: previewRestore }, restore.busy && !restore.preview ? t("backupPreviewing") : t("backupPreview")),
-              h("span", { className: "sp-hint" }, t("backupPreviewHint"))),
-            restore.error != null ? h("div", { className: "sp-notice sp-noticeError", role: "alert" }, restore.error) : null,
-            restore.notice != null ? h("div", { className: "sp-notice sp-noticeOk", role: "status" }, restore.notice) : null,
-            renderRestorePreview()));
+            restore.error != null ? h("div", { className: "sp-field" }, h("div", { className: "sp-notice sp-noticeError", role: "alert" }, h("span", null, restore.error))) : null,
+            restore.notice != null ? h("div", { className: "sp-field" }, h("div", { className: "sp-notice sp-noticeOk", role: "status" }, h("span", null, restore.notice))) : null,
+            renderRestorePreview()
+          ], null, "import"));
       }
 
       var tabContent;
@@ -2855,35 +3135,31 @@ window.__ModuleLoader__.load({
       else if (tab === "backup") tabContent = renderBackup();
       else tabContent = renderOverview();
 
-      var configTab = tab === "overview" || tab === "providers" || tab === "advanced";
+      var tabItems = TABS.map(function (item) { return { id: item.id, label: t(item.key) }; });
 
-      return h("div", { className: "sp-root" },
-        h("div", { className: "sp-head" },
-          h("h2", { className: "sp-title" }, t("title")),
-          h("p", { className: "sp-sub" }, t("subtitle"))),
-        h("div", { className: "sp-tabs", role: "tablist" }, TABS.map(function (item) {
-          var active = tab === item.id;
-          return h("button", {
-            key: item.id,
-            type: "button",
-            role: "tab",
-            "aria-selected": active ? "true" : "false",
-            className: "sp-tab" + (active ? " sp-tabActive" : ""),
-            onClick: function () { setTab(item.id); }
-          }, t(item.key));
-        })),
-        configTab ? renderFeedback() : null,
-        h("div", { role: "tabpanel" }, tabContent));
+      return h("div", { className: "sp-root" + (props.showHeader === true ? " sp-rootPadding" : "") },
+        titleBlock,
+        h(SegmentedTabs, { items: tabItems, value: tab, onChange: setTab, label: t("title") }),
+        renderFeedback(),
+        h("div", { role: "tabpanel", style: { minWidth: 0 } }, tabContent));
     }
 
-    /** `settings.section` 的页面组件。 */
+    /** 左下角「设置」弹窗 `settings.section` 页面组件（带标题）。 */
     function SearchPoolSection(props) {
       var locale = resolveLocale(Card.ctx);
-      var t = locale && typeof locale.bind === "function" ? locale.bind(LOCALE_NS) : null;
-      return h(SearchPoolContent, { t: t });
+      var t = locale && typeof locale.bind === "function" ? locale.bind(LOCALE_NS) : function (key, params) { return translateFrom(DICT.en, key, params); };
+      return h(SearchPoolContent, { t: t, showHeader: true });
     }
 
-    /** `plugins.row.config` 的兼容卡片：折叠态复用旧摘要，展开后挂完整设置内容。 */
+    /** 包页「设置」标签页 `plugins.bundle.config` 组件：直接展开完整设置，无二次折叠、不重复 Hero 标题。 */
+    function SearchPoolBundleConfig(props) {
+      var locale = resolveLocale(Card.ctx);
+      var t = locale && typeof locale.bind === "function" ? locale.bind(LOCALE_NS) : function (key, params) { return translateFrom(DICT.en, key, params); };
+      if (props && props.view === "summary") return t("rowSummaryDesc");
+      return h(SearchPoolContent, { t: t, showHeader: false });
+    }
+
+    /** 旧宿主（无 plugins.bundle.config）回退：plugins.row.config 行内折叠卡片。 */
     function SearchPoolRowCard(props) {
       var scope = Card.scope;
       var locale = resolveLocale(Card.ctx);
@@ -2909,24 +3185,15 @@ window.__ModuleLoader__.load({
         return h("span", { className: "sp-rowDesc" }, t("rowSummaryDesc") + (count > 0 ? t("rowKeyCount", { n: String(count) }) : ""));
       }
 
-      if (config == null) {
-        return h("li", { className: "sp-rowCard" },
-          h("div", { className: "sp-rowHeader", role: "status" },
-            h("span", { className: "sp-rowHeadText" },
-              h("span", { className: "sp-rowName" }, t("rowTitle")),
-              h("span", { className: "sp-rowDesc" }, t("rowDesc")))),
-          h("div", { className: "sp-rowBody" },
-            h("p", { className: "sp-hint" }, status === "unavailable" ? t("statusUnavailable") : t("loading"))));
-      }
-
       return h("li", { className: "sp-rowCard" },
-        h("button", { type: "button", className: "sp-rowHeader", "aria-expanded": open, onClick: function () { setOpen(!open); } },
+        h("button", { type: "button", className: "sp-rowHeader", "aria-expanded": open ? "true" : "false", onClick: function () { setOpen(!open); } },
           h("span", { className: "sp-rowHeadText" },
-            h("span", { className: "sp-rowName" }, t("rowTitle")),
-            h("span", { className: "sp-rowDesc" }, t("rowDesc"))),
-          h("span", { className: "sp-badge sp-badge-muted" }, t("keyCount", { n: String(collectRefs(config).length) })),
+            h("span", { style: { fontSize: "14px", fontWeight: 500 } }, t("rowTitle")),
+            h("span", { className: "sp-rowDesc" }, config != null ? t("rowKeyCount", { n: String(collectRefs(config).length) }) : t("rowDesc"))),
           h(Chevron, { className: "sp-chevron" + (open ? " sp-chevronOpen" : "") })),
-        open ? h("div", { className: "sp-rowBody" }, h(SearchPoolContent, { t: t })) : null);
+        open ? h("div", { className: "sp-rowBody" }, config == null
+          ? h("p", { className: "sp-hint" }, status === "unavailable" ? t("statusUnavailable") : t("loading"))
+          : h(SearchPoolContent, { t: t, showHeader: false })) : null);
     }
 
     /** 解析 locale 服务：先 ctx.get("locale")（无需静态 inject），再退回 ctx.locale。 */
@@ -2991,7 +3258,6 @@ window.__ModuleLoader__.load({
       } catch (e) {
         credentialKey = "remote.credentials";
       }
-      // remote 命名空间（cordis 关联服务）必须显式 inject 才能访问；属性访问保持点号。
       ctx.inject(["remote", credentialKey], function (rctx) {
         Card.remoteCtx = rctx;
         Card.api = makeCredentialsApi(rctx);
@@ -3000,9 +3266,20 @@ window.__ModuleLoader__.load({
         }
       });
 
-      // 兼容入口：插件行的内联配置卡片（0.1.7+ plugins.row.config）。
+      // 0.4 包页：注册包级配置，直接显示在「搜索 Key 池 → 设置」标签页正文顶部。
+      // 检测槽位是否由宿主声明（ctx.slots.spec(name)）；旧宿主没有该槽位时回退行级卡片，
+      // 避免行配置与包级配置同时出现两套入口。
+      var hasBundleConfigSlot = hasSlotSpec(ctx, "plugins.bundle.config");
       ctx.effect(function () {
         return ctx.configForms.whileServed([SETTINGS_NS], function () {
+          if (hasBundleConfigSlot) {
+            return ctx.slots.inject("plugins.bundle.config", function () {
+              return ctx.slots.register({
+                name: "plugins.bundle.config",
+                key: BUNDLE_CONFIG_KEY
+              }, SearchPoolBundleConfig);
+            });
+          }
           return ctx.slots.inject("plugins.row.config", function () {
             return ctx.slots.register({
               name: "plugins.row.config",
@@ -3010,10 +3287,9 @@ window.__ModuleLoader__.load({
             }, SearchPoolRowCard);
           });
         });
-      }, "dsh-web-search-pool: row settings card");
+      }, "dsh-web-search-pool: package settings");
 
-      // 新版设置页：settings.section（order 在官方分区之后）与导航图标。
-      // 即使 locale 服务尚未就绪也用内置文案注册，保证设置页始终可达；图标槽在旧宿主缺失时静默跳过。
+      // 左下角「设置」弹窗：settings.section 与导航图标（与包页设置共用同一界面）。
       try {
         ctx.effect(function () {
           return ctx.slots.inject("settings.section", function () {
@@ -3026,7 +3302,7 @@ window.__ModuleLoader__.load({
           });
         }, "dsh-web-search-pool: settings section");
       } catch (e) {
-        console.warn("search-pool: settings.section unavailable", e);
+        // 旧宿主没有该槽位：静默跳过。
       }
       try {
         ctx.effect(function () {
@@ -3038,8 +3314,14 @@ window.__ModuleLoader__.load({
           });
         }, "dsh-web-search-pool: settings icon");
       } catch (e2) {
-        // 旧宿主没有这个槽：保留默认图标，不影响分页注册。
+        // 旧宿主没有图标槽：保留默认图标。
       }
+    }
+
+    /** 判断宿主是否声明了指定槽位；无 spec 方法或抛错时返回 false。 */
+    function hasSlotSpec(ctx, name) {
+      if (ctx == null || ctx.slots == null || typeof ctx.slots.spec !== "function") return false;
+      try { return ctx.slots.spec(name) != null; } catch (e) { return false; }
     }
 
     exports.apply = apply;
@@ -3068,7 +3350,12 @@ window.__ModuleLoader__.load({
       errorTextFor: errorTextFor,
       restoreFingerprint: restoreFingerprint,
       SearchPoolIcon: SearchPoolIcon,
-      makeCredentialsApi: makeCredentialsApi
+      makeCredentialsApi: makeCredentialsApi,
+      orderedPriorityList: orderedPriorityList,
+      moveInList: moveInList,
+      hasSlotSpec: hasSlotSpec,
+      BUNDLE_CONFIG_KEY: BUNDLE_CONFIG_KEY,
+      ROW_CONFIG_KEY: ROW_CONFIG_KEY
     };
 
     return module.exports;

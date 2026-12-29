@@ -1,6 +1,6 @@
 {
   "name": "dsh-web-search-pool",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "private": false,
   "description": "Multi-key, multi-provider web search and fetch (Tavily, Exa, Brave, Serper, SearXNG, Firecrawl + custom sources) for DeepSeek Harness",
   "type": "module",

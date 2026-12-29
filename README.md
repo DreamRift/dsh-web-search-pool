@@ -15,7 +15,7 @@ GitHub：<https://github.com/DreamRift/dsh-web-search-pool>
 - 搜索高级参数：Tavily 支持 `answer`、`advanced` 深度、主题、时间范围与域名过滤；Exa 支持 `useAutoprompt`、`highlights` / `summary` 深度提取、域名与起始日期过滤；`auto` 可按查询语义落定，`off` 关闭同维度派生参数；Brave / Serper / SearXNG / Firecrawl 以空值表示不传；各供应商高级参数可在设置页「高级功能」按供应商编辑、保存即热生效
 - `web_fetch` 走 Tavily Extract，默认 `basic` 深度控制成本
 - Exa 匿名免费层（不填 key 即用，全局 1 次/秒）；SearXNG 配置实例地址后可无 key 匿名访问
-- 独立设置页：`设置 → 搜索 Key 池`（同时保留插件行「配置」入口），分为概览、供应商与 Key、高级功能、用量、备份与恢复五区；密钥输入 write-only，不显示明文、不提供复制按钮
+- 设置页：0.10.1 起位于 **插件 → 搜索 Key 池 → 设置** 标签页正文顶部（包级 `plugins.bundle.config`，不再折叠进组件行），同时保留左下角 **设置 → 搜索 Key 池** 分区（`settings.section`）共用同一界面；分为概览、供应商与 Key、高级功能、用量、备份与恢复五区；总开关与搜索/抓取开关点击即保存，供应商与高级参数共用供应商选择器，Key 默认折叠为摘要行，供应商优先级可视化排序；密钥输入 write-only，不显示明文、不提供复制按钮
 - 用量展示：「用量」分区按供应商显示重置周期内已用 / 总额 / 剩余与进度条，可手动刷新；Tavily、Serper、Firecrawl 查询上游额度，Brave、SearXNG、Exa 与自定义来源只保留本地请求计数
 - 备份与恢复：导出配置与密钥（默认明文，可选密码加密 scrypt + AES-256-GCM）；导入先返回差异预览，确认后先写凭据再写配置，失败回滚
 - 密钥只通过 DSH credentials 以环境变量引用保存，不写入设置、日志或仓库（用户主动导出的备份除外，见「安全」）
@@ -32,11 +32,11 @@ GitHub：<https://github.com/DreamRift/dsh-web-search-pool>
 
 插件已发布到 npm：<https://www.npmjs.com/package/dsh-web-search-pool>。
 
-- 桌面版：**设置 → 插件 → 安装**，输入 `dsh-web-search-pool@0.10.0`（省略 `@版本` 即最新版）。
-- CLI profile：`dsh plugin --profile <profile> add dsh-web-search-pool@0.10.0`。
+- 桌面版：**设置 → 插件 → 安装**，输入 `dsh-web-search-pool@0.10.1`（省略 `@版本` 即最新版）。
+- CLI profile：`dsh plugin --profile <profile> add dsh-web-search-pool@0.10.1`。
 
-安装后在 **设置 → 搜索 Key 池** 打开设置页（或插件页 `dsh-web-search-pool` → `web-search-pool`
-行 →「配置」），在「供应商与 Key」添加凭据引用（如 `TAVILY_API_KEY_1`）并在 DSH 凭据中写入密钥即可。
+安装后在 **插件 → 搜索 Key 池 → 设置**（或左下角 **设置 → 搜索 Key 池**）的「供应商与 Key」
+添加凭据引用（如 `TAVILY_API_KEY_1`）并在 DSH 凭据中写入密钥即可。
 
 ## 工作方式
 
