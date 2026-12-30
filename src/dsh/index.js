@@ -47,6 +47,7 @@ import { SearchPoolProvider, SEARCH_POOL_PROVIDER_ID } from './provider.js';
 import { SearchTakeover, OFFICIAL_SEARCH_PROVIDER_IDS } from './takeover.js';
 import { UsageService } from './usage.js';
 import { registerSurface } from './surface.js';
+import { normalizeUsageCacheMs } from '../core/constants.js';
 
 export { Config, resolveOptions };
 export { SearchPoolProvider, SEARCH_POOL_PROVIDER_ID };
@@ -265,20 +266,24 @@ export function apply(ctx, config) {
   }
 
   /**
-   * volatile 配置变化（设置卡片保存 / patch 编辑）：切换接管状态，
-   * 并尽快刷新 Tavily 额度缓存（增删 key 后立刻反映额度门禁）。
+   * volatile 配置变化（设置卡片保存 / patch 编辑）：切换接管状态。
+   * 0.10.2 起普通配置保存不再触发 Tavily 额度请求；仅当 `usageCacheMs` 变化时重设定时周期，
+   * 其余时刻由独立定时器按固定周期刷新（增删 key 后下一轮定时刷新自然覆盖，最迟一个周期）。
    * 注意：loader 的 volatile 提交不会重挂插件，Ref 值与这里的事件是权威来源。
    */
+  let lastUsageCacheMs = normalizeUsageCacheMs(snapshotConfig(config).usageCacheMs);
   const onVolatileUpdate = () => {
-    const next = snapshotConfig(config);
+    const next = resolveOptions(ctx, snapshotConfig(config));
     takeover.setEnabled(next.enabled);
     takeover.setSearchEnabled(next.searchEnabled);
     takeover.setFallbackToOfficial(next.fallbackToOfficial);
     takeover.setFetchEnabled(next.fetchEnabled);
     takeover.setFetchFallbackToOfficial(next.fetchFallbackToOfficial);
-    provider.refreshUsage(resolveOptions(ctx, next)).catch((error) => {
-      ctx.logger?.warn?.('search-pool: usage refresh after config change failed: ' + String(error?.message ?? error));
-    });
+    const nextUsageCacheMs = normalizeUsageCacheMs(next.usageCacheMs);
+    if (nextUsageCacheMs !== lastUsageCacheMs) {
+      lastUsageCacheMs = nextUsageCacheMs;
+      provider.startUsageTimer(() => resolveOptions(ctx, snapshotConfig(config)), { immediate: true });
+    }
   };
   ctx.on('loader/volatile-update', onVolatileUpdate);
 
@@ -292,14 +297,9 @@ export function apply(ctx, config) {
   ctx.on('loader/config-update', onReload);
   ctx.on('loader/partial-dispose', onReload);
 
-  // 启动后后台刷新一次 Tavily 额度（单飞；无 Tavily key 时仅记录“没有可查询的 key”）。
-  provider.refreshUsage(resolveOptions(ctx, snapshotConfig(config))).catch((error) => {
-    ctx.logger?.warn?.('search-pool: initial Tavily usage refresh failed: ' + String(error?.message ?? error));
-  });
-  // 预取用量快照（含 Serper/Firecrawl 额度接口；与上面的 Tavily 刷新共享单飞）。
-  usage.snapshot().catch((error) => {
-    ctx.logger?.warn?.('search-pool: initial usage snapshot failed: ' + String(error?.message ?? error));
-  });
+  // 独立额度定时刷新器：启动立即刷一次（受硬预算保护），此后按 usageCacheMs 周期运行，
+  // 与搜索/抓取路径完全解耦，搜索多少次都不会触发额度请求。
+  provider.startUsageTimer(() => resolveOptions(ctx, snapshotConfig(config)));
 
   /** 写回插件行配置：仅当宿主 loader 可定位到本插件行时可用（否则恢复接口返回 503）。 */
   const applyConfig = async (nextConfig) => {

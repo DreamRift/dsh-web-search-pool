@@ -335,22 +335,30 @@ export class UsageService {
     return task;
   }
 
-  /** Tavily 额度刷新：provider 自己有单飞与 15s 总超时，这里只在缓存过期/强制时触发。 */
+  /**
+   * Tavily 额度读取/刷新：
+   * - 非 force（浏览设置页 GET /usage）：已有额度缓存时只读缓存，不发起远程请求
+   *   （远程刷新由 provider 的独立定时器负责）；仅在启动后尚无首次结果且未在退避期时补一次。
+   * - force（手动「刷新全部」POST /usage/refresh）：触发 provider.refreshUsage，
+   *   但底层仍受每 Key 每 10 分钟 8 次硬预算与 429 冷却约束，超限只保留旧值不会把缓存打穿。
+   */
   async _ensureTavily(options, force) {
     const provider = this.provider;
     if (provider == null || typeof provider.refreshUsage !== 'function') return;
     const cache = provider._usageCache;
-    const ttl = finiteNumber(options?.usageCacheMs) ?? DEFAULTS.usageCacheMs;
-    if (!force && cache != null && finiteNumber(cache.fetchedAt) != null && this.now() - cache.fetchedAt < ttl) return;
-    if (!force && this._tavilyRetryAt != null && this.now() < this._tavilyRetryAt) return;
-    const before = cache?.fetchedAt ?? null;
+    // 非强制读取：已有成功返回过的 key 快照时只读缓存；首次全失败（byRef 为空）允许在 30s 退避后补拉一次。
+    if (!force) {
+      const hasAnyValue = (cache?.byRef?.size ?? 0) > 0;
+      if (hasAnyValue) return;
+      if (this._tavilyRetryAt != null && this.now() < this._tavilyRetryAt) return;
+    }
     try {
       await provider.refreshUsage(options);
-      const after = provider._usageCache?.fetchedAt ?? null;
-      // 刷新成功会写回带新 fetchedAt 的缓存；未更新（失败或无 key）时短暂退避。
-      this._tavilyRetryAt = after !== before ? null : this.now() + Math.max(1_000, Math.min(ttl, 30_000));
+      const after = provider._usageCache?.byRef?.size ?? 0;
+      // 未拿到任何有效缓存时短暂退避，避免页面刷新连打；拿到数据则由独立定时器维护。
+      this._tavilyRetryAt = after > 0 ? null : this.now() + 30_000;
     } catch (error) {
-      this._tavilyRetryAt = this.now() + Math.max(1_000, Math.min(ttl, 30_000));
+      this._tavilyRetryAt = this.now() + 30_000;
       this.logger?.warn?.('search-pool usage: Tavily refresh failed: ' + errorText(error));
     }
   }
@@ -378,14 +386,36 @@ export class UsageService {
       if (entry.refs.length === 0 || this.provider == null || typeof this.provider.refreshUsage !== 'function') return base;
       const cache = this.provider._usageCache;
       const byRef = cache?.byRef instanceof Map ? cache.byRef : new Map();
+      const hardFailed = cache?.hardFailedRefs instanceof Set ? cache.hardFailedRefs : new Set();
+      const report = this.provider._usageLastReport ?? null;
       const items = [];
-      const errors = [];
+      const missing = [];
+      const staleHard = [];
       for (const ref of entry.refs) {
         const usage = byRef.get(ref);
-        if (usage == null) errors.push(ref);
-        else items.push({ ...usage, period: 'month' });
+        if (usage == null) missing.push(ref);
+        else {
+          items.push({ ...usage, period: 'month' });
+          if (hardFailed.has(ref)) staleHard.push(ref);
+        }
       }
-      return this._apiEntry(base, items, errors, cache?.fetchedAt ?? null);
+      const merged = this._apiEntry(base, items, missing, cache?.fetchedAt ?? null);
+      if (missing.length > 0) {
+        merged.message = (report?.message != null ? report.message + '；' : '') + `仅已返回 ${items.length}/${entry.refs.length} 把密钥的额度数据`;
+      }
+      // 只有真正发起了请求或解析凭据但失败时才标 partial；纯预算/冷却保护跳过不报故障（不亮黄标）。
+      if (staleHard.length > 0) {
+        merged.status = 'partial';
+        const retryText = report?.retryAt != null ? `；预计 ${Math.max(0, Math.ceil((report.retryAt - this.now()) / 1000))} 秒后可再次刷新` : '';
+        const detail = report?.message != null && report.message !== '' ? report.message + ' — ' : '';
+        const headline = report?.rateLimited
+          ? '额度接口限流(HTTP 429)保护中，当前显示上次成功的额度'
+          : `部分密钥(${staleHard.length} 把)本轮未更新，当前显示上次成功的额度`;
+        merged.message = detail + headline + retryText;
+      } else if (missing.length === 0 && report?.message != null) {
+        merged.message = report.message;
+      }
+      return merged;
     }
 
     if (ENDPOINTS[entry.provider] == null || entry.refs.length === 0) return base;
@@ -461,6 +491,7 @@ export class UsageService {
       used: 0,
       limit: 0,
       remaining: 0,
+      partial: false,
       localRequests: { total: 0, ok: 0, failed: 0 },
     };
     let anyUsed = false;
@@ -468,6 +499,7 @@ export class UsageService {
     let anyRemaining = false;
     for (const entry of out) {
       if (entry.source === 'api') {
+        if (entry.status !== 'ok') totals.partial = true;
         if (entry.used != null) { totals.used += entry.used; anyUsed = true; }
         if (entry.limit != null) { totals.limit += entry.limit; anyLimit = true; }
         if (entry.remaining != null) { totals.remaining += entry.remaining; anyRemaining = true; }

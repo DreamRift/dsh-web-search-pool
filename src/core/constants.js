@@ -8,7 +8,7 @@ export const PROVIDER_TAVILY = 'tavily';
 export const PROVIDER_EXA = 'exa';
 
 /** 插件版本与对外 User-Agent（发版时随 package.json 同步；由测试守住一致）。 */
-export const PLUGIN_VERSION = '0.10.0';
+export const PLUGIN_VERSION = '0.10.2';
 export const USER_AGENT = `dsh-web-search-pool/${PLUGIN_VERSION}`;
 
 /** 调度策略。 */
@@ -17,6 +17,25 @@ export const STRATEGY_LEAST_USED = 'least-used';
 
 /** 30 天（毫秒）：额度耗尽后的默认长冷却时长。 */
 export const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * Tavily 官方 `GET /usage` 限流规则（2026-12-30 核验
+ * https://docs.tavily.com/documentation/rate-limits）：
+ * Development 与 Production 均为每把 Key 每 10 分钟最多 10 次请求。
+ * 客户端硬预算设为每 10 分钟 8 次（留 2 次余量给未来窗口滑动误差/上游共享 IP 场景），
+ * 默认定时刷新间隔 75 秒：等距 75 秒时任意 10 分钟窗口最多 8 次，绝不触发限流。
+ */
+export const USAGE_RATE_WINDOW_MS = 10 * 60 * 1000;
+export const USAGE_MAX_REQUESTS_PER_WINDOW = 8;
+export const USAGE_RATE_LIMIT_COOLDOWN_MS = 65_000;
+/** 额度定时刷新允许的最小间隔（ms），防止误配高频轮询。 */
+export const USAGE_MIN_INTERVAL_MS = 60_000;
+
+/** 归一化额度自动刷新间隔（ms）：非正数/非有限值用默认值 75000，其余最小收敛到 60000。 */
+export function normalizeUsageCacheMs(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.max(USAGE_MIN_INTERVAL_MS, n) : 75_000;
+}
 
 /**
  * 默认配置值——唯一权威来源。DSH 层的 config schema 与 `resolveOptions` 的回退值
@@ -28,7 +47,12 @@ export const DEFAULTS = {
   allowedFails: 3,
   cooldownMs: 30_000,
   retryAfterFallbackMs: 1_000,
-  usageCacheMs: 300_000,
+  /**
+   * 额度自动刷新间隔（毫秒）。0.10.2 起与搜索/抓取完全解耦，由独立定时器按此周期刷新；
+   * 默认 75 秒（每 10 分钟 8 次 < 官方 10 次）。运行期归一化最小间隔 60000ms，
+   * 且底层仍有每 Key 每 10 分钟最多 8 次的硬预算兜底。
+   */
+  usageCacheMs: 75_000,
   quotaReserveCredits: 2,
   quotaExhaustedCooldownMs: THIRTY_DAYS_MS,
   /** 单次搜索请求（每个 key 尝试）的默认超时（毫秒）；0 表示禁用。 */

@@ -38,7 +38,9 @@
         allowedFails: 3
         cooldownMs: 30000
         retryAfterFallbackMs: 1000
-        usageCacheMs: 300000
+        # 0.10.2 起额度刷新独立定时执行（与搜索/抓取解耦）。默认 75000ms：
+        # 每 10 分钟最多 8 次 < Tavily 官方 10 次/10 分钟限流。
+        usageCacheMs: 75000
         quotaReserveCredits: 2
         quotaExhaustedCooldownMs: 2592000000
         requestTimeoutMs: 20000

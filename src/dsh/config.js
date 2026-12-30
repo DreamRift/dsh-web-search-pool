@@ -31,7 +31,7 @@
 import z from '@deepseek-ai/schemastery';
 import { credentialRef } from '@deepseek-ai/dsh-credentials';
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment';
-import { PROVIDER_TAVILY, PROVIDER_EXA, DEFAULTS } from '../core/constants.js';
+import { PROVIDER_TAVILY, PROVIDER_EXA, DEFAULTS, normalizeUsageCacheMs } from '../core/constants.js';
 
 /** 自定义来源可用的四种适配器协议。 */
 const CUSTOM_ADAPTER_TYPES = ['brave', 'serper', 'searxng', 'firecrawl'];
@@ -181,7 +181,11 @@ export const Config = z.object({
   allowedFails: z.number().step(1).min(1).default(DEFAULTS.allowedFails).volatile(),
   cooldownMs: z.number().min(0).default(DEFAULTS.cooldownMs).volatile(),
   retryAfterFallbackMs: z.number().min(0).default(DEFAULTS.retryAfterFallbackMs).volatile(),
-  /** Tavily `/usage` 缓存刷新间隔（毫秒）。 */
+  /**
+   * 额度定时刷新间隔（毫秒）。0.10.2 起与搜索/抓取解耦，由独立定时器按此间隔刷新；
+   * 默认 75 秒（对应每 10 分钟 8 次，低于 Tavily 官方 10 次/10 分钟限流）。
+   * 运行期经 normalizeUsageCacheMs 统一归一化（最小 60000ms），并叠加每 Key 每 10 分钟 8 次硬预算。
+   */
   usageCacheMs: z.number().min(0).default(DEFAULTS.usageCacheMs).volatile(),
   /** 判定"不够下一次使用"的保留额度（Tavily advanced search 为 2 credits）。 */
   quotaReserveCredits: z.number().min(0).default(DEFAULTS.quotaReserveCredits).volatile(),
@@ -479,7 +483,7 @@ export function resolveOptions(ctx, config) {
     allowedFails: root.allowedFails ?? DEFAULTS.allowedFails,
     cooldownMs: root.cooldownMs ?? DEFAULTS.cooldownMs,
     retryAfterFallbackMs: root.retryAfterFallbackMs ?? DEFAULTS.retryAfterFallbackMs,
-    usageCacheMs: root.usageCacheMs ?? DEFAULTS.usageCacheMs,
+    usageCacheMs: normalizeUsageCacheMs(root.usageCacheMs),
     quotaReserveCredits: root.quotaReserveCredits ?? DEFAULTS.quotaReserveCredits,
     quotaExhaustedCooldownMs: root.quotaExhaustedCooldownMs ?? DEFAULTS.quotaExhaustedCooldownMs,
     requestTimeoutMs: root.requestTimeoutMs ?? DEFAULTS.requestTimeoutMs,

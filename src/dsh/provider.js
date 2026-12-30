@@ -10,7 +10,15 @@ import { KeyPool } from '../core/key-pool.js';
 import { TokenBucketLimiter } from '../core/rate-limiter.js';
 import { Scheduler } from '../core/scheduler.js';
 import { RateLimitError, ProviderHttpError, isAbortError } from '../core/errors.js';
-import { PROVIDER_TAVILY, PROVIDER_EXA, DEFAULTS } from '../core/constants.js';
+import {
+  PROVIDER_TAVILY,
+  PROVIDER_EXA,
+  DEFAULTS,
+  USAGE_RATE_WINDOW_MS,
+  USAGE_MAX_REQUESTS_PER_WINDOW,
+  USAGE_RATE_LIMIT_COOLDOWN_MS,
+  normalizeUsageCacheMs,
+} from '../core/constants.js';
 import {
   isSameOriginUrl,
   sanitizeFetchResult,
@@ -209,6 +217,14 @@ export class SearchPoolProvider {
     this._usageRefreshPromise = null;
     this._quotaExhaustedRefs = new Set();
     this._disposed = false;
+    /** 每个凭据 ref 在 10 分钟滚动窗口内的查额请求时间戳（含失败与手动刷新）。 */
+    this._usageRequestHistory = new Map();
+    /** 某 ref 触发 429 后的冷却截止时间（ms 时间戳）；冷却期内不再发请求。 */
+    this._usageCooldownUntil = new Map();
+    /** 最近一次额度刷新状态，供用量页解释 partial/限流原因而不抹掉旧数据。 */
+    this._usageLastReport = null;
+    /** 独立定时刷新句柄（递归 setTimeout，间隔 = usageCacheMs，受预算/冷却约束）。 */
+    this._usageTimerSession = null;
   }
 
   /**
@@ -256,74 +272,182 @@ export class SearchPoolProvider {
     // fetchImpl 是构造期注入（测试用），不属于池快照比较面；合并后传入建池。
     this._poolCache = buildPool(this._fetchImpl != null ? { ...options, fetchImpl: this._fetchImpl } : options);
     this._poolOptions = options;
-    this._usageCache = null;
     return this._poolCache;
   }
 
   /**
-   * 刷新所有 Tavily key 的额度快照并发布给设置页（单飞：并发调用复用同一次刷新）。
-   * 只统计有凭据的 Tavily key；Exa 没有公开余额接口，不计入。
-   * @param {object} options
-   * @returns {Promise<object|null>}
+   * 刷新全部（按 credentialRef 去重后的）Tavily key 额度快照（单飞）。
+   * 只由独立定时器或手动「刷新全部」触发，搜索/抓取路径绝不调用。
    */
   refreshUsage(options) {
     if (this._usageRefreshPromise != null) return this._usageRefreshPromise;
-    this._usageRefreshPromise = this._performUsageRefresh(options)
+    const run = this._performUsageRefresh(options)
       .catch((error) => {
         options.recordRequest?.({ provider: PROVIDER_TAVILY, keyId: '*', ok: false, code: 'USAGE_REFRESH_FAILED', message: String(error?.message ?? error) });
         return this._usageCache;
       })
       .finally(() => {
-        this._usageRefreshPromise = null;
+        if (this._usageRefreshPromise === run) this._usageRefreshPromise = null;
       });
-    return this._usageRefreshPromise;
+    this._usageRefreshPromise = run;
+    return run;
+  }
+
+  /** 该 ref 当前是否处于 429 冷却期。 */
+  isUsageCoolingDown(ref, now = Date.now()) {
+    const until = this._usageCooldownUntil.get(ref);
+    if (until == null || now >= until) {
+      if (until != null) this._usageCooldownUntil.delete(ref);
+      return false;
+    }
+    return true;
+  }
+
+  /** 窗口内剩余预算是否充足（不记账）。 */
+  canRequestUsage(ref, now = Date.now()) {
+    if (this.isUsageCoolingDown(ref, now)) return false;
+    const history = (this._usageRequestHistory.get(ref) ?? []).filter((ts) => now - ts < USAGE_RATE_WINDOW_MS);
+    return history.length < USAGE_MAX_REQUESTS_PER_WINDOW;
+  }
+
+  /** 最早腾出预算窗口名额的时间戳；窗口未满返回 0。 */
+  _usageBudgetResumeAt(ref, now = Date.now()) {
+    const history = (this._usageRequestHistory.get(ref) ?? [])
+      .filter((ts) => now - ts < USAGE_RATE_WINDOW_MS)
+      .sort((a, b) => a - b);
+    if (history.length < USAGE_MAX_REQUESTS_PER_WINDOW) return 0;
+    return history[0] + USAGE_RATE_WINDOW_MS;
+  }
+
+  /** 某个 ref 下次可以真正发起请求的时间戳（立即可发则 <= now）。 */
+  _nextUsageEligibleAt(ref, now = Date.now()) {
+    const cooldownUntil = this._usageCooldownUntil.get(ref) ?? 0;
+    const cooldownReadyAt = cooldownUntil > now ? cooldownUntil : 0;
+    const budgetReadyAt = this._usageBudgetResumeAt(ref, now);
+    return Math.max(cooldownReadyAt, budgetReadyAt);
+  }
+
+  _recordUsageRequest(ref, now = Date.now()) {
+    const history = (this._usageRequestHistory.get(ref) ?? []).filter((ts) => now - ts < USAGE_RATE_WINDOW_MS);
+    history.push(now);
+    this._usageRequestHistory.set(ref, history);
+  }
+
+  /** 按 ref 去重收集当前配置中的 Tavily 凭据条目（同一凭据配多条 entry 也只查一次）。 */
+  _tavilyUsageTargets(options) {
+    const seen = new Set();
+    const targets = [];
+    for (const entry of options.entries ?? []) {
+      if (entry.provider !== PROVIDER_TAVILY || entry.credentialRef == null) continue;
+      const ref = String(entry.credentialRef);
+      if (seen.has(ref)) continue;
+      seen.add(ref);
+      targets.push({ entry, ref });
+    }
+    return targets;
+  }
+
+  /** 当前全部目标中「最早」可发起新请求的时刻（供定时器排期与 UI 倒计时同源使用）。 */
+  _earliestUsageResumeAt(targets, now = Date.now()) {
+    let earliest = Infinity;
+    for (const { ref } of targets) {
+      const ready = this._nextUsageEligibleAt(ref, now);
+      if (ready < earliest) earliest = ready;
+    }
+    return earliest === Infinity ? 0 : earliest;
   }
 
   /**
-   * 额度刷新的实现：并行查询全部 Tavily key 的 `/usage`（受 15 秒总超时保护）。
-   * 写回缓存前校验 pool 未被重建（配置变化会重建 pool 并清缓存，避免旧数据错配新配置）。
+   * 额度刷新实现（15s 总超时）：
+   * - 先查凭据再记预算：未发出 HTTP（凭据缺失/resolveKey 异常）不消耗预算，也不删旧快照；
+   * - 真正调用 adapter.getUsage 前才 _recordUsageRequest；
+   * - 429 按 Retry-After（至少 65s）冷却；失败/保护性跳过的 key 若已有历史成功值则保留数值；
+   * - 保护性跳过（预算/冷却）且已有快照的 key 不视为故障（不写入 hardFailedRefs）。
    */
   async _performUsageRefresh(options) {
-    const entries = (options.entries ?? []).filter((entry) => entry.provider === PROVIDER_TAVILY && entry.credentialRef != null);
-    const pool = this._getPool(options);
-    if (entries.length === 0) {
-      const emptySnapshot = { updatedAt: Date.now(), totalUsed: 0, totalLimit: 0, keys: [] };
-      if (this._poolCache === pool) this._usageCache = { fetchedAt: Date.now(), byRef: new Map() };
-      this._recoverQuota(options, pool);
-      this._logUsage(emptySnapshot, '没有可查询的 Tavily key');
-      return emptySnapshot;
+    const targets = this._tavilyUsageTargets(options);
+    const prevCache = this._usageCache;
+    const prevByRef = prevCache?.byRef instanceof Map ? prevCache.byRef : new Map();
+    const byRef = new Map(prevByRef);
+    const failedRefs = new Set();
+    const hardFailedRefs = new Set();
+    const errors = [];
+    const skipNotes = [];
+    let rateLimited = false;
+
+    if (targets.length === 0) {
+      this._usageCache = { fetchedAt: Date.now(), lastAttemptAt: Date.now(), byRef: new Map(), failedRefs: new Set(), hardFailedRefs: new Set() };
+      this._usageLastReport = { rateLimited: false, retryAt: null, message: null };
+      this._recoverQuota(options, this._getPool(options));
+      this._logUsage({ updatedAt: Date.now(), totalUsed: 0, totalLimit: 0, keys: [] }, '没有可查询的 Tavily key');
+      return { updatedAt: Date.now(), totalUsed: 0, totalLimit: 0, keys: [] };
     }
 
-    const adapter = new TavilyAdapter({ retryAfterFallbackMs: options.retryAfterFallbackMs });
-    const byRef = new Map();
-    const errors = [];
-    let totalUsed = 0;
-    let totalLimit = 0;
-    let hasLimit = false;
+    const now = Date.now();
+    const runnable = [];
+    for (const { entry, ref } of targets) {
+      if (this.isUsageCoolingDown(ref, now)) {
+        skipNotes.push(`${ref}: 429 冷却中`);
+        continue;
+      }
+      if (!this.canRequestUsage(ref, now)) {
+        skipNotes.push(`${ref}: 已达 10 分钟安全预算上限`);
+        continue;
+      }
+      let apiKey;
+      try {
+        apiKey = await options.resolveKey(entry, undefined);
+      } catch (error) {
+        apiKey = null;
+        errors.push(`${ref}: 凭据解析异常 (${String(error?.message ?? error)})`);
+      }
+      if (apiKey == null || apiKey === '') {
+        if (!errors.some((m) => m.startsWith(ref + ':'))) errors.push(`${ref}: 未配置凭据`);
+        failedRefs.add(ref);
+        hardFailedRefs.add(ref);
+        continue;
+      }
+      runnable.push({ entry, ref, apiKey });
+    }
+
+    // 只对真正准备发起 HTTP 的 key 扣预算（同步记账，无 TOCTOU 间隙）。
+    for (const { ref } of runnable) this._recordUsageRequest(ref, now);
+
+    const adapter = new TavilyAdapter({
+      retryAfterFallbackMs: options.retryAfterFallbackMs,
+      ...(this._fetchImpl != null ? { fetchImpl: this._fetchImpl } : {}),
+    });
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), USAGE_REFRESH_TIMEOUT_MS);
     try {
-      // 并行查询（每个任务内部已捕获全部异常）；总超时经共享 controller 传播到所有请求。
-      await Promise.all(entries.map(async (entry) => {
+      await Promise.all(runnable.map(async ({ entry, ref, apiKey }) => {
         try {
-          const apiKey = await options.resolveKey(entry, controller.signal);
-          if (apiKey == null) {
-            errors.push(`${entry.credentialRef}: 未配置凭据`);
-            return;
-          }
           const usage = await adapter.getUsage(apiKey, controller.signal);
-          byRef.set(entry.credentialRef, { ...usage, ref: entry.credentialRef });
-          if (usage.limit != null) {
-            hasLimit = true;
-            totalUsed += usage.used;
-            totalLimit += usage.limit;
-          }
+          byRef.set(ref, { ...usage, ref });
         } catch (error) {
+          failedRefs.add(ref);
+          hardFailedRefs.add(ref);
           if (controller.signal.aborted === true) {
-            errors.push(`${entry.credentialRef}: 刷新超时`);
+            errors.push(`${ref}: 刷新超时`);
             return;
           }
-          errors.push(`${entry.credentialRef}: ${String(error?.message ?? error)}`);
+          if (error?.code === 'RATE_LIMIT' || error?.status === 429 || error instanceof RateLimitError) {
+            rateLimited = true;
+            const cooldownMs = Math.max(USAGE_RATE_LIMIT_COOLDOWN_MS, Number(error?.retryAfterMs) || 0);
+            const retryAt = Date.now() + cooldownMs;
+            const prevCooldown = this._usageCooldownUntil.get(ref) ?? 0;
+            if (retryAt > prevCooldown) this._usageCooldownUntil.set(ref, retryAt);
+            errors.push(`${ref}: 额度接口限流(HTTP 429)，${Math.ceil(cooldownMs / 1000)}秒后重试`);
+            options.recordRequest?.({
+              provider: entry.provider,
+              keyId: entry.id,
+              ok: false,
+              code: 'USAGE_RATE_LIMITED',
+              message: String(error?.message ?? error),
+            });
+            return;
+          }
+          errors.push(`${ref}: ${String(error?.message ?? error)}`);
           options.recordRequest?.({
             provider: entry.provider,
             keyId: entry.id,
@@ -337,8 +461,34 @@ export class SearchPoolProvider {
       clearTimeout(timeout);
     }
 
+    // 清理已从配置中移除的凭据；保留仍在配置中但本轮失败/跳过的 key 的旧数据。
+    const activeRefs = new Set(targets.map((t) => t.ref));
+    for (const ref of [...byRef.keys()]) {
+      if (!activeRefs.has(ref)) byRef.delete(ref);
+    }
+    let totalUsed = 0;
+    let totalLimit = 0;
+    let hasLimit = false;
+    for (const item of byRef.values()) {
+      if (item.limit != null) {
+        hasLimit = true;
+        totalUsed += item.used ?? 0;
+        totalLimit += item.limit;
+      }
+    }
+
+    const lastNow = Date.now();
+    const retryAt = this._earliestUsageResumeAt(targets, lastNow);
+    this._usageLastReport = {
+      rateLimited,
+      retryAt: retryAt > lastNow ? retryAt : null,
+      message: errors.length > 0
+        ? errors.join('；')
+        : (skipNotes.length > 0 ? '安全限频保护中（当前显示已有额度快照）：' + skipNotes.join('；') : null),
+    };
+
     const snapshot = {
-      updatedAt: Date.now(),
+      updatedAt: lastNow,
       totalUsed,
       totalLimit: hasLimit ? totalLimit : 0,
       keys: [...byRef.values()].map((usage) => ({
@@ -349,23 +499,74 @@ export class SearchPoolProvider {
         plan: usage.plan,
       })),
     };
-    if (this._poolCache === pool) {
-      // pool 未被重建才写回，避免刷新期间配置变化导致旧 byRef 错配新 entries。
-      this._usageCache = { fetchedAt: Date.now(), byRef };
-      this._recoverQuota(options, pool);
-    }
-    const diagnostic = errors.length > 0 ? 'Tavily 额度刷新部分失败: ' + errors.join('; ') : '';
+    const anySucceededThisRound = runnable.some(({ ref }) => byRef.has(ref) && !failedRefs.has(ref));
+    this._usageCache = {
+      fetchedAt: anySucceededThisRound ? lastNow : (prevCache?.fetchedAt ?? lastNow),
+      lastAttemptAt: lastNow,
+      byRef,
+      failedRefs: new Set(failedRefs),
+      hardFailedRefs,
+    };
+    this._recoverQuota(options, this._getPool(options));
+    const diagnostic = errors.length > 0
+      ? 'Tavily 额度刷新部分失败: ' + errors.join('; ')
+      : (skipNotes.length > 0 ? 'Tavily 额度刷新安全跳过: ' + skipNotes.join('; ') : '');
     this._logUsage(snapshot, diagnostic);
     return snapshot;
   }
 
   /**
-   * 后台刷新入口：缓存未过期直接跳过；过期/为空时发起单飞刷新（不阻塞调用方）。
-   * 搜索路径用它做「尽力而为」的额度闸门数据维护——额度刷新绝不拖慢搜索首字节。
+   * 启动独立的额度定时刷新循环（0.10.2 起与搜索/抓取完全解耦）。
+   * 每次调用生成独立会话对象（session）；重启或 dispose 时旧会话被标记 cancelled，
+   * 即便旧 tick 正处于 await 中，返回后也会立即退出而不会再排期（杜绝双定时器链与孤儿定时器）。
    */
-  _kickUsageRefresh(options) {
-    if (this._usageCache != null && Date.now() - this._usageCache.fetchedAt < options.usageCacheMs) return;
-    this.refreshUsage(options);
+  startUsageTimer(getOptions, deps = {}) {
+    this.stopUsageTimer();
+    if (this._disposed) return;
+    const session = { cancelled: false, timer: null, clearTimer: deps.clearTimer ?? ((t) => clearTimeout(t)) };
+    this._usageTimerSession = session;
+    const setTimer = deps.setTimer ?? ((fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; });
+
+    const schedule = (delay) => {
+      if (session.cancelled || this._disposed) return;
+      session.timer = setTimer(runTick, delay);
+    };
+    const runTick = () => {
+      if (session.cancelled || this._disposed) return Promise.resolve();
+      return (async () => {
+        try {
+          await this.refreshUsage(getOptions());
+        } catch (error) {
+          getOptions()?.recordRequest?.({
+            provider: PROVIDER_TAVILY,
+            keyId: '*',
+            ok: false,
+            code: 'USAGE_TIMER_FAILED',
+            message: String(error?.message ?? error),
+          });
+        }
+        if (session.cancelled || this._disposed) return;
+        const opts = getOptions();
+        const interval = normalizeUsageCacheMs(opts?.usageCacheMs);
+        const now = Date.now();
+        const targets = this._tavilyUsageTargets(opts ?? {});
+        const earliest = this._earliestUsageResumeAt(targets, now);
+        const delay = earliest > now ? Math.min(interval, Math.max(1_000, earliest - now)) : interval;
+        schedule(delay);
+      })();
+    };
+    if (deps.immediate === false) schedule(normalizeUsageCacheMs(getOptions()?.usageCacheMs));
+    else void runTick();
+  }
+
+  stopUsageTimer() {
+    const session = this._usageTimerSession;
+    if (session) {
+      session.cancelled = true;
+      if (session.timer != null) session.clearTimer(session.timer);
+      session.timer = null;
+      this._usageTimerSession = null;
+    }
   }
 
   /**
@@ -394,9 +595,12 @@ export class SearchPoolProvider {
   /** 插件卸载时释放缓存状态；此后搜索直接判定不可用（配合 index.js 的 dispose）。 */
   dispose() {
     this._disposed = true;
+    this.stopUsageTimer();
     this._poolCache = null;
     this._poolOptions = null;
     this._usageCache = null;
+    this._usageRequestHistory.clear();
+    this._usageCooldownUntil.clear();
   }
 
   /**
@@ -482,9 +686,8 @@ export class SearchPoolProvider {
     const timeoutMs = options.requestTimeoutMs ?? DEFAULTS.requestTimeoutMs;
     let lastError = null;
 
-    // fetch 同样消耗 Tavily credits：后台维护额度缓存（不阻塞首字节），闸门用旧缓存判断。
+    // 0.10.2 起额度刷新完全独立化：抓取只读已有额度快照做门禁，绝不触发 /usage 请求。
     if (pool.adapters[PROVIDER_TAVILY] != null) {
-      this._kickUsageRefresh(options);
       this._recoverQuota(options, pool);
     }
 
@@ -641,10 +844,9 @@ export class SearchPoolProvider {
     const tried = new Set();
     const timeoutMs = options.requestTimeoutMs ?? DEFAULTS.requestTimeoutMs;
 
-    // 后台维护 Tavily 额度缓存（不阻塞搜索）：未过期直接复用，过期则单飞刷新，
-    // 本轮闸门用旧缓存判断；完全无缓存时闸门先放行，靠上游错误兜底（刷新完成后自动恢复闸门）。
+    // 0.10.2 起额度刷新完全独立化：搜索只读定时器/手动维护的额度快照做门禁，
+    // 绝不因搜索或缓存过期触发 /usage 请求；完全无缓存时闸门先放行，靠上游错误兜底。
     if (pool.adapters[PROVIDER_TAVILY] != null) {
-      this._kickUsageRefresh(options);
       this._recoverQuota(options, pool);
     }
 

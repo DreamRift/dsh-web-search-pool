@@ -66,7 +66,7 @@ window.__ModuleLoader__.load({
       allowedFails: 3,
       cooldownMs: 30000,
       retryAfterFallbackMs: 1000,
-      usageCacheMs: 300000,
+      usageCacheMs: 75000,
       quotaReserveCredits: 2,
       quotaExhaustedCooldownMs: 2592000000,
       requestTimeoutMs: 20000
@@ -228,7 +228,8 @@ window.__ModuleLoader__.load({
         cooldownMs: "冷却时长（毫秒）",
         retryAfterFallbackMs: "失败后等待（毫秒）",
         requestTimeoutMs: "单次请求超时（毫秒）",
-        usageCacheMs: "额度刷新间隔（毫秒）",
+        usageCacheMs: "额度自动刷新间隔（毫秒）",
+        usageCacheMsHint: "建议保持默认 75000ms（75 秒）或更高：Tavily 官方限流为每把 Key 每 10 分钟 10 次，默认间隔对应每 10 分钟 8 次，留有安全余量。",
         quotaReserveCredits: "保留下次额度（credits）",
         quotaExhaustedHours: "额度耗尽长冷却（小时）",
         providersTitle: "供应商与 Key",
@@ -356,7 +357,7 @@ window.__ModuleLoader__.load({
         advLang: "语言（lang）",
         advScrapeMarkdown: "额外抓取 Markdown（scrapeMarkdown）",
         usageTitle: "用量",
-        usageDesc: "每个供应商在重置周期内的额度快照；不可查询的供应商显示本地请求计数。",
+        usageDesc: "每个供应商在重置周期内的额度快照；额度由独立定时器刷新（默认 75 秒/次，每 10 分钟不超 8 次），与搜索/抓取次数无关。",
         usageRefreshAll: "刷新全部",
         usageRefreshing: "刷新中…",
         usageLoading: "正在查询供应商额度（首次可能需要约 15 秒）…",
@@ -378,6 +379,7 @@ window.__ModuleLoader__.load({
         usageSourceLocal: "本地统计",
         usageSourceNone: "无",
         usageTotals: "合计",
+        usagePartialHint: "注：部分密钥额度尚未返回或本轮未更新，上方合计仅为已返回密钥的小计，不代表全池完整额度。",
         usageRefresh: "刷新",
         usageUnavailable: "用量接口不可用：确认插件已安装并在桌面/Web profile 运行。",
         usageRefreshFailed: "刷新额度失败",
@@ -479,7 +481,7 @@ window.__ModuleLoader__.load({
         customNewUntitled: "未命名来源",
         customEnabled: "启用该自定义来源",
         providersKeyHint: "提示：新增或修改 Key 后请点击底部「保存并生效」；密钥仅在你输入新值时更新。",
-        usageLoadHint: "额度快照保存在内存中；手动刷新会实时查询上游额度接口。",
+        usageLoadHint: "额度快照保存在内存中；手动刷新会查询上游接口，但受每 10 分钟 8 次安全预算保护，超限时保留上次额度。",
         usageByProvider: "各供应商用量"
       },
       en: {
@@ -556,7 +558,8 @@ window.__ModuleLoader__.load({
         cooldownMs: "Cooldown (ms)",
         retryAfterFallbackMs: "Wait after failure (ms)",
         requestTimeoutMs: "Request timeout (ms)",
-        usageCacheMs: "Usage refresh interval (ms)",
+        usageCacheMs: "Quota auto-refresh interval (ms)",
+        usageCacheMsHint: "Keep default 75000ms (75s) or higher: Tavily limits /usage to 10 calls per 10 min per key; 75s equals 8 calls per 10 min.",
         quotaReserveCredits: "Reserved quota (credits)",
         quotaExhaustedHours: "Exhausted long cooldown (hours)",
         providersTitle: "Providers & keys",
@@ -684,7 +687,7 @@ window.__ModuleLoader__.load({
         advLang: "Language (lang)",
         advScrapeMarkdown: "Scrape Markdown (scrapeMarkdown)",
         usageTitle: "Usage",
-        usageDesc: "Quota snapshots per provider within the current reset period; non-queryable providers show local request counts.",
+        usageDesc: "Quota snapshots per provider; quota refreshes on an independent timer (75s default, max 8 per 10 min), decoupled from search/fetch calls.",
         usageRefreshAll: "Refresh all",
         usageRefreshing: "Refreshing…",
         usageLoading: "Querying provider quotas (the first read may take about 15 seconds)…",
@@ -706,6 +709,7 @@ window.__ModuleLoader__.load({
         usageSourceLocal: "Local counters",
         usageSourceNone: "None",
         usageTotals: "Total",
+        usagePartialHint: "Note: quota for some keys is missing or not refreshed this round; totals above are partial sums of returned keys only.",
         usageRefresh: "Refresh",
         usageUnavailable: "The usage API is unavailable. Check that the plugin is installed and running in the desktop/web profile.",
         usageRefreshFailed: "Failed to refresh quotas",
@@ -807,7 +811,7 @@ window.__ModuleLoader__.load({
         customNewUntitled: "Unnamed source",
         customEnabled: "Enable this custom source",
         providersKeyHint: "Click \"Save & apply\" at the bottom after adding or editing keys. Secrets only update when you type a new value.",
-        usageLoadHint: "Quota snapshots are kept in memory; manual refresh queries upstream quota APIs live.",
+        usageLoadHint: "Snapshots are kept in memory; manual refresh queries upstream APIs subject to an 8-per-10-min safety budget and keeps last known quota on limits.",
         usageByProvider: "Usage by provider",
       }
     };
@@ -2626,7 +2630,7 @@ window.__ModuleLoader__.load({
                   field(t("cooldownMs"), textInput(draft.cooldownMs, "30000", function (v) { patchDraft({ cooldownMs: v }); }, t("cooldownMs"), { inputMode: "numeric" }), null),
                   field(t("retryAfterFallbackMs"), textInput(draft.retryAfterFallbackMs, "1000", function (v) { patchDraft({ retryAfterFallbackMs: v }); }, t("retryAfterFallbackMs"), { inputMode: "numeric" }), null),
                   field(t("requestTimeoutMs"), textInput(draft.requestTimeoutMs, "20000", function (v) { patchDraft({ requestTimeoutMs: v }); }, t("requestTimeoutMs"), { inputMode: "numeric" }), null),
-                  field(t("usageCacheMs"), textInput(draft.usageCacheMs, "300000", function (v) { patchDraft({ usageCacheMs: v }); }, t("usageCacheMs"), { inputMode: "numeric" }), null),
+                  field(t("usageCacheMs"), textInput(draft.usageCacheMs, "75000", function (v) { patchDraft({ usageCacheMs: v }); }, t("usageCacheMs"), { inputMode: "numeric" }), t("usageCacheMsHint")),
                   field(t("quotaReserveCredits"), textInput(draft.quotaReserveCredits, "2", function (v) { patchDraft({ quotaReserveCredits: v }); }, t("quotaReserveCredits"), { inputMode: "numeric" }), null),
                   field(t("quotaExhaustedHours"), textInput(draft.quotaExhaustedHours, "720", function (v) { patchDraft({ quotaExhaustedHours: v }); }, t("quotaExhaustedHours"), { inputMode: "numeric" }), null)),
                 h("p", { className: "sp-hint" }, t("schedulerHint2"))))
@@ -2967,7 +2971,8 @@ window.__ModuleLoader__.load({
             statItem(t("usageUsed"), numberText(totals.used, t("usageNotAvailable")), true, "used"),
             statItem(t("usageLimit"), numberText(totals.limit, t("usageNotAvailable")), true, "limit"),
             statItem(t("usageRemaining"), numberText(totals.remaining, t("usageNotAvailable")), true, "remaining"),
-            statItem(t("totalRequests"), local ? numberText(local.total, "0") : t("usageNotAvailable"), true, "local")) : null
+            statItem(t("totalRequests"), local ? numberText(local.total, "0") : t("usageNotAvailable"), true, "local")) : null,
+          totals && totals.partial === true ? h("p", { className: "sp-hint", style: { marginTop: "8px" }, key: "partialHint" }, t("usagePartialHint")) : null
         ], null, "usage-top"));
         if (usage.data) {
           headChildren.push(items.length === 0
